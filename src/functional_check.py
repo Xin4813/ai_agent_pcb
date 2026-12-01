@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 import re
-from .safety import _pins, _GND_RE
+from .safety import _pins, _GND_RE, _regulator_output
 
 _SUPPLY_RE = re.compile(r"^(vcc|vdd|vbus|\+?\d+(?:\.\d+)?v|3v3|5v|vin)", re.I)
 _VOLTAGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*v", re.I)
@@ -164,7 +164,7 @@ def _check_connector_function(items: list, by_ref: dict, pin_net: dict,
     # 1) USB 口 GND
     for it in items:
         sym = str(it.get("symbol", "")).lower()
-        if not ("conn_01x05" in sym or "usb_micro" in sym or "usb_type" in sym):
+        if not re.search(r"conn_01x0[45]|usb_micro|usb_type", sym):
             continue
         ref = it.get("ref", "")
         names = [pin_net.get((ref, str(n)), "") for n in range(1, 6)]
@@ -182,7 +182,11 @@ def _check_connector_function(items: list, by_ref: dict, pin_net: dict,
             except Exception:
                 pass
         if gnd_pin is None:
-            gnd_pin = "5"
+            try:
+                nums = [int(n) for n in symbol_lib.pin_names(it.get("symbol", ""))]
+                gnd_pin = str(max(nums)) if nums else "5"
+            except Exception:
+                gnd_pin = "5"
         gnd_net = pin_net.get((ref, gnd_pin))
         if gnd_net is None:
             issues.append(f"USB 连接器 {ref} 的 GND 脚 {gnd_pin} 悬空——"
@@ -196,6 +200,36 @@ def _check_connector_function(items: list, by_ref: dict, pin_net: dict,
             if id_net and not _GND_RE.search(id_net):
                 issues.append(f"USB Micro-B {ref} 的 ID 脚 4 接在 {id_net}；"
                               f"设备模式应悬空（或 OTG 主机模式接 GND）")
+        # VBUS 必须接到稳压输入/5V 网。LLM 常把它留在只有一脚的 USB_VCC
+        # 或误接到 SWDIO/R232 等信号网；ERC/视觉/安全全绿但插 USB 取不到电。
+        vbus_pin = None
+        if symbol_lib:
+            try:
+                for num, nm in symbol_lib.pin_names(it.get("symbol", "")).items():
+                    if re.search(r"vbus|^vcc$|^5v$|vb|电源", str(nm), re.I):
+                        vbus_pin = str(num)
+                        break
+            except Exception:
+                pass
+        if vbus_pin is None:
+            vbus_pin = "1"
+        vn = pin_net.get((ref, vbus_pin))
+        if vn is None:
+            issues.append(f"USB 连接器 {ref} 的 VBUS 脚 {vbus_pin} 悬空——"
+                          f"插 USB 取不到电")
+        else:
+            supply_net = bool(_SUPPLY_RE.match(vn))
+            if not supply_net:
+                for reg in items:
+                    if "regulator" not in str(reg.get("symbol", "")).lower():
+                        continue
+                    if pin_net.get((reg["ref"], "3")) == vn or \
+                       pin_net.get((reg["ref"], "1")) == vn:
+                        supply_net = True
+                        break
+            if not supply_net:
+                issues.append(f"USB 连接器 {ref} 的 VBUS 脚 {vbus_pin} 接在 {vn} "
+                              f"而非稳压输入/5V 网——插 USB 取不到电或倒灌信号线")
     # 1a2) USB-UART 桥内置 D+ 上拉，不能再把「USB_DP_PULLUP」电阻挂到 MCU GPIO。
     #     形态：3V3 ─R─ USB_DP_PULLUP ─ MCU 空闲 GPIO（典型 PA11/PA12）。
     #     它不是 D+ 上拉，只会永久拉高 GPIO；ERC/视觉/安全均视为合法。
@@ -329,6 +363,56 @@ def _check_connector_function(items: list, by_ref: dict, pin_net: dict,
                         issues.append(f"MCU {ref} 的调试脚 {num}({nm}，{label}) "
                                       f"完全悬空、未引出 SWD 排针——程序无法烧录/调试")
                     break
+    return issues, checked
+
+
+def _check_regulator_output_caps(items: list, by_ref: dict, pin_net: dict,
+                                 net_pins: dict, symbol_lib=None) -> tuple[list, int]:
+    """检查“输出滤波电容”是否误接在稳压器输入端（四检全绿的语义错误）。"""
+    issues: list[str] = []
+    checked = 0
+    if not symbol_lib:
+        return issues, checked
+    cap_pat = re.compile(r"输出滤波|输出电容|output filter|output decoupl", re.I)
+
+    def norm(name) -> str:
+        return re.sub(r"[~{}]", "", str(name)).replace("_", "").strip().upper()
+
+    for reg in items:
+        if _regulator_output(reg) is None:
+            continue
+        try:
+            pmap = symbol_lib.pin_names(reg.get("symbol", ""))
+        except Exception:
+            continue
+        vo = next((str(num) for num, name in pmap.items()
+                   if norm(name) in ("VO", "VOUT")), None)
+        vi = next((str(num) for num, name in pmap.items()
+                   if norm(name) in ("VI", "VIN")), None)
+        rg = next((str(num) for num, name in pmap.items()
+                   if norm(name) in ("GND", "VSS")), None)
+        if not vo or not vi or not rg:
+            continue
+        vo_net = pin_net.get((reg["ref"], vo))
+        vi_net = pin_net.get((reg["ref"], vi))
+        gnd = pin_net.get((reg["ref"], rg))
+        if not vo_net or not vi_net or not gnd or vo_net == vi_net:
+            continue
+        checked += 1
+        for cap in items:
+            if not str(cap.get("symbol", "")).lower().startswith("device:c"):
+                continue
+            if not cap_pat.search(f"{cap.get('name', '')} {cap.get('desc', '')}"):
+                continue
+            for pin, other in (("1", "2"), ("2", "1")):
+                if pin_net.get((cap["ref"], pin)) != vi_net:
+                    continue
+                if pin_net.get((cap["ref"], other)) != gnd:
+                    continue
+                issues.append(
+                    f"{cap['ref']} 标注为输出滤波电容却接在 {reg['ref']} 输入端 "
+                    f"{vi_net}，输出端 {vo_net} 无滤波电容——LDO 易振荡/纹波过大")
+                break
     return issues, checked
 
 
@@ -509,6 +593,12 @@ def check_functional(bom: dict, netlist: dict, symbol_lib=None) -> dict:
         items, by_ref, pin_net, net_pins, symbol_lib)
     issues.extend(p0_issues)
     checked += p0_checked
+
+    # 4e) 输出滤波电容误接稳压器输入端：LDO 输出端无滤波会振荡，四检全绿。
+    cap_issues, cap_checked = _check_regulator_output_caps(
+        items, by_ref, pin_net, net_pins, symbol_lib)
+    issues.extend(cap_issues)
+    checked += cap_checked
 
     # 5) LED 阴阳极不能同网（短路）
     leds: list[dict] = []

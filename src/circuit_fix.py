@@ -384,6 +384,60 @@ def _fix_power(items, ops, lib, fixes):
     fixes.append(f"把 {', '.join(chip_refs)} 的 {'/'.join(moved_names)} 从 {old} 迁到 {v33}")
 
 
+def _fix_regulator_output_caps(items, ops, lib, fixes: list[str]) -> None:
+    """把明确标注“输出滤波/输出电容”的电容从稳压器输入端迁到输出端。
+
+    BOM 里写了“输出滤波电容”却接到 VI/USB 5V 输入网，是 ERC、视觉、安全、
+    功能四检都看不出的语义错误：稳压器输出端没有滤波/储能电容，轻则输出
+    纹波和瞬态差，重则 LDO 振荡；ESP32/STM32 这类突发电流的芯片会复位。
+    判据只看 BOM 语义 + 稳压器 VI/VO/GND 实际接线，不依赖网名/位号。
+    """
+    if not lib:
+        return
+    cap_pat = re.compile(r"输出滤波|输出电容|output filter|output decoupl", re.I)
+
+    def norm(name) -> str:
+        return re.sub(r"[~{}]", "", str(name)).replace("_", "").strip().upper()
+
+    for reg in items:
+        if _regulator_output(reg) is None:
+            continue
+        try:
+            pmap = lib.pin_names(reg.get("symbol", ""))
+        except Exception:
+            continue
+        vo = next((str(num) for num, name in pmap.items()
+                   if norm(name) in ("VO", "VOUT")), None)
+        vi = next((str(num) for num, name in pmap.items()
+                   if norm(name) in ("VI", "VIN")), None)
+        rg = next((str(num) for num, name in pmap.items()
+                   if norm(name) in ("GND", "VSS")), None)
+        if not vo or not vi or not rg:
+            continue
+        vo_net = ops.name(f"{reg['ref']}:{vo}")
+        vi_net = ops.name(f"{reg['ref']}:{vi}")
+        gnd = ops.name(f"{reg['ref']}:{rg}")
+        if not vo_net or not vi_net or not gnd or vo_net == vi_net:
+            continue
+
+        for cap in items:
+            if not str(cap.get("symbol", "")).lower().startswith("device:c"):
+                continue
+            desc = f"{cap.get('name', '')} {cap.get('desc', '')}"
+            if not cap_pat.search(desc):
+                continue
+            for pin, other in (("1", "2"), ("2", "1")):
+                if ops.name(f"{cap['ref']}:{pin}") != vi_net:
+                    continue
+                if ops.name(f"{cap['ref']}:{other}") != gnd:
+                    continue
+                ops.attach(f"{cap['ref']}:{pin}", vo_net)
+                fixes.append(
+                    f"{cap['ref']}（输出滤波）从稳压器输入端 {vi_net} 改接输出端 "
+                    f"{vo_net}——原接法让 {reg['ref']} 输出无滤波电容，LDO 易振荡")
+                break
+
+
 def _fix_regulator_input(items, ops, lib, fixes: list[str]) -> None:
     """稳压器 VI/VIN 悬空时补 5V 输入网（必要时新增 2 针电源接口）。
 
@@ -2474,8 +2528,8 @@ def _mcu_uart_role(pin_name: str, net_name: str) -> str | None:
 # MCU 上的 UART 功能脚：KiCad 的 alternate 名形如
 # "PA9 TIM1_CH2 USART1_TX" / "PA10 TIM1_CH3 USART1_RX"。
 # 只认 USART/UART 语义或明确的 TXD/RXD，不把 CAN_TX / USB_DP 当串口。
-_UART_MCU_TX_RE = re.compile(r"(?:usart|uart)\s*\d*\s*[_-]?\s*tx\b|\btxd\b", re.I)
-_UART_MCU_RX_RE = re.compile(r"(?:usart|uart)\s*\d*\s*[_-]?\s*rx\b|\brxd\b", re.I)
+_UART_MCU_TX_RE = re.compile(r"(?:usart|uart)\s*\d*\s*[_-]?\s*tx\b|\btxd\d*\b", re.I)
+_UART_MCU_RX_RE = re.compile(r"(?:usart|uart)\s*\d*\s*[_-]?\s*rx\b|\brxd\d*\b", re.I)
 
 
 def _mcu_uart_pin_candidates(item, lib) -> dict[str, list[tuple[int, str, str]]]:
@@ -3606,6 +3660,95 @@ def _fix_usb_connector_ground(items, ops, lib, fixes: list[str]) -> None:
                          f"已更正为 USB 连接器标注")
 
 
+def _fix_usb_connector_vbus(items, ops, lib, fixes: list[str]) -> None:
+    """接了 USB D± 的连接器，VBUS 脚必须接到稳压器输入/5V 网。
+
+    LLM 常把 USB 的 VBUS 单独留在 `USB_VCC` 这类只有一脚的孤立网里，电源
+    输入排针/稳压器 VI 却在另一张 VCC 网。ERC 不报（连接器针脚悬空合法），
+    视觉/安全也不报，但板子插 USB 取不到电。按符号引脚语义找 VBUS，按
+    稳压器 VI / USB 桥片 VCC 找真正的输入网，不依赖网名或位号。
+    """
+    for it in items:
+        if not _is_usb_connector(it, lib):
+            continue
+        ref = it["ref"]
+        netnames = [str(n.get("name") or "") for n in ops.nets
+                    if any(p.startswith(ref + ":") for p in n["pins"])]
+        if not any(re.search(r"usb_d[+-]|(^|_)d[+-]$", n, re.I) for n in netnames):
+            continue
+        d_p, d_m = _usb_data_pins(it, lib)
+        vbus_pin = None
+        if lib:
+            try:
+                for num, nm in lib.pin_names(it["symbol"]).items():
+                    if re.search(r"vbus|^vcc$|^5v$|vb|电源", str(nm), re.I):
+                        vbus_pin = str(num)
+                        break
+            except Exception:
+                pass
+        if vbus_pin is None:
+            try:
+                nums = sorted(int(n) for n in lib.pin_names(it["symbol"]))
+            except Exception:
+                nums = []
+            # 4/5 针 USB（A/B/Micro-B）脚序：1=VBUS，2=D−，3=D+。
+            if nums and "1" not in (d_p, d_m):
+                vbus_pin = "1"
+        if vbus_pin is None:
+            continue
+
+        pin = f"{ref}:{vbus_pin}"
+        current = ops.name(pin)
+        # 已接到稳压器输入/电源网就幂等；接到别的合理网不动。
+        if current and len(ops.members(current)) > 1:
+            if any(_SUPPLY_RE.match(n.get("name", "")) for n in ops.nets
+                   if n["name"] == current):
+                continue
+
+        target = None
+        for reg in items:
+            if _regulator_output(reg) is None:
+                continue
+            try:
+                pmap = lib.pin_names(reg["symbol"]) if lib else {}
+            except Exception:
+                pmap = {}
+            vi = next((str(num) for num, nm in pmap.items()
+                       if re.sub(r"[~{}]", "", str(nm)).replace("_", "").upper()
+                       in ("VI", "VIN")), None)
+            if vi:
+                n = ops.name(f"{reg['ref']}:{vi}")
+                if n and not _GND_RE.search(n):
+                    target = n
+                    break
+        if target is None:
+            for it2 in items:
+                sym = str(it2.get("symbol", "")).lower()
+                if "interface" not in sym and "usb" not in sym:
+                    continue
+                for num, nm in (lib.pin_names(it2["symbol"]).items() if lib else []):
+                    if re.sub(r"[~{}]", "", str(nm)).replace("_", "").upper() == "VCC":
+                        n = ops.name(f"{it2['ref']}:{num}")
+                        if n and not _GND_RE.search(n):
+                            target = n
+                            break
+                if target:
+                    break
+        if target is None:
+            for n in ops.nets:
+                nm = str(n.get("name") or "")
+                if re.fullmatch(r"(\+?5v|vcc|vbus|usb_vbus)", nm, re.I):
+                    target = nm
+                    break
+        if not target or target == current:
+            continue
+        ops.attach(pin, target)
+        fixes.append(
+            f"USB 连接器 {ref} 的 VBUS 脚 {vbus_pin} 原"
+            f"{'悬空' if not current else '在孤立网 ' + current}，"
+            f"已接到稳压器输入/USB 5V 网 {target}（否则插 USB 取不到电）")
+
+
 def _fix_usb_id_pin(items, ops, lib, fixes: list[str]) -> None:
     """Micro-B 的 ID 脚不能当普通 GPIO/握手线用。
 
@@ -4166,6 +4309,7 @@ def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     _shorten_connector_net_names(ops)
     _fix_vbus_on_3v3_output(items, ops, symbol_lib, fixes)  # 先分离倒灌的 USB 5V，再让 _fix_power 拆 3.3V
     _fix_power(items, ops, symbol_lib, fixes)
+    _fix_regulator_output_caps(items, ops, symbol_lib, fixes)  # 输出滤波电容误接输入端→迁到 VO
     _fix_regulator_input(items, ops, symbol_lib, fixes)  # 稳压器 VI 悬空→补输入电源网/接口
     _fix_power_input_connector(items, ops, symbol_lib, fixes)  # 标注 5V 的输入口误接 3.3V 网→回到稳压器输入
     _fix_power_header_return(items, ops, symbol_lib, fixes)  # 2P 电源排针两脚同接电源网→2脚改 GND
@@ -4186,6 +4330,7 @@ def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     _fix_uart_missing_link(items, ops, symbol_lib, fixes)  # TXD/RXD 整对漏接→补到 MCU USART 脚
     _fix_uart_txrx_cross(items, ops, symbol_lib, fixes)  # TXD/RXD 与 MCU TX/RX 直连→对调
     _fix_usb_connector_ground(items, ops, symbol_lib, fixes)  # USB 口 GND 悬空 → 补地
+    _fix_usb_connector_vbus(items, ops, symbol_lib, fixes)  # USB VBUS 孤立网 → 稳压器输入/5V
     _fix_usb_id_pin(items, ops, symbol_lib, fixes)  # Micro-B ID 误接 DTR/RTS/GPIO → 悬空
     _fix_uart_osc_bias(items, ops, symbol_lib, fixes)  # XI/XO 被 5V 上拉电阻偏置 → 断开
     _fix_uart_v3_decoupling(items, ops, symbol_lib, fixes)  # V3 电容跨接 5V → 改到 GND
