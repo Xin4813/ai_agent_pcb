@@ -1834,8 +1834,7 @@ def _fix_power_input_connector(items, ops, lib, fixes: list[str]) -> None:
 def _usb_vbus_net(ops, items, lib) -> str | None:
     """找 USB VBUS 的 5V 来源；没有真实来源时返回 None，避免凭空造电源。"""
     for it in items:
-        sym = it.get("symbol", "").lower()
-        if "conn_01x05" in sym or "usb_micro" in sym or "usb_type" in sym:
+        if _is_usb_connector(it, lib):
             vbus = _connector_vbus_pin(ops, it, lib)
             n = ops.name(f"{it['ref']}:{vbus}") if vbus is not None else None
             if n and not _GND_RE.search(n):
@@ -1870,9 +1869,7 @@ def _ensure_usb_connector(items, ops, lib, ur, fixes):
     这会让电路里只剩串口芯片、没有 USB 口，D+/D− 无处可接。这里按通用判据
     补一个 5 针 USB 连接器，并接到已有 5V/GND，不凭空创建电源网。
     """
-    usb = next((it for it in items
-                if "conn_01x05" in it.get("symbol", "").lower()
-                or "usb_micro" in it.get("symbol", "").lower()), None)
+    usb = _find_usb_connector(items, lib)
     if usb:
         return usb
     vbus = _usb_vbus_net(ops, items, lib)
@@ -1910,8 +1907,37 @@ def _has_load_cap(ops, items, net: str, gnd: str) -> bool:
     return False
 
 
+def _is_usb_connector(it, lib=None) -> bool:
+    """是否物理 USB 连接器：认符号族，也认 4 针 Type-C/Type-B 的 value/desc 语义。
+
+    LLM 常用 Conn_01x04_Pin 表示简化 USB（1=VBUS 2=D± 3=D∓ 4=GND），
+    符号族本身看不出 USB 语义，必须结合 value/desc/name。只认 conn_01x0x
+    连接器符号，避免把普通 4 针排针误判成 USB。
+    """
+    sym = str(it.get("symbol", "")).lower()
+    # 必须是物理连接器符号族：Interface_USB:CH340G 这类芯片符号也含 "usb"，
+    # 若只凭 sym 含 usb 判断，会把转串口芯片本身当成 USB 口，D± 全接错。
+    if not re.search(r"connector:|conn_01x0[45]", sym):
+        return False
+    if "usb" in sym or "conn_01x05" in sym:
+        return True
+    # 通用 Conn_01x04_Pin 看不出 USB 语义，靠 value/desc/name 判定
+    label = " ".join(str(it.get(k, "")) for k in ("value", "name", "desc"))
+    return bool(re.search(r"usb|type-?[bc]|micro-?[ab]", label, re.I))
+
+
+def _find_usb_connector(items, lib=None):
+    """按符号+语义找板上物理 USB 口（含 4 针 Type-C/Type-B）。"""
+    return next((it for it in items if _is_usb_connector(it, lib)), None)
+
+
 def _usb_data_pins(usb, lib):
-    """USB 连接器的 D+/D− 脚号：优先符号引脚名，通用 5 针连接器用 Micro-B 物理脚位。"""
+    """USB 连接器的 D+/D− 脚号：优先符号引脚名，无名字时按物理脚位推断。
+
+    4 针 USB 的 D± 在中间两脚，但 LLM 对 2/3 谁是 D+ 并不稳定（5ae8b32d
+    用 2=D+、056de8d4 用 3=D+）。这里不硬判方向：_fix_usb 会按 UART 侧
+    UD± 的现状决定是否对调，只要把两脚分别挂到 UD± 两条网即可。
+    """
     pm = {}
     if lib:
         try:
@@ -1922,9 +1948,11 @@ def _usb_data_pins(usb, lib):
     d_m = [p for p, n in pm.items() if n in ("D-", "USB_D-")]
     if not d_p or not d_m:
         sym = usb.get("symbol", "").lower()
-        if ("conn_01x05" in sym or "usb_micro" in sym
+        if "conn_01x04" in sym or _is_usb_connector(usb, lib):
+            # 4 针 USB：1=VBUS 2/3=D± 4=GND；默认 3=D+ 2=D−（Micro-B 同序）
+            d_p, d_m = (d_p or ["3"]), (d_m or ["2"])
+        elif ("conn_01x05" in sym or "usb_micro" in sym
                 or "usb_type" in sym or "usb-a" in sym):
-            # Micro-B / Type-A 通用 5 针：VBUS=1, D−=2, D+=3, ID=4, GND=5。
             d_p, d_m = (d_p or ["3"]), (d_m or ["2"])
     return next(iter(d_p), "3"), next(iter(d_m), "2")
 
@@ -2947,7 +2975,10 @@ def _fix_crystal_load_caps(items, ops, lib, fixes: list[str]) -> None:
             if n and n != gnd:
                 cap_nets.add(n)
     for n in list(cap_nets):
-        if _GND_RE.search(n) or _SUPPLY_RE.match(n):
+        # 不能用 _GND_RE.search(n)：LLM 常把浮空网命名成 C7_GND / XTAL_GND，
+        # 子串含 gnd 会被误判「已接地」而跳过，实际根本没并进主地。
+        # 只有当该网**就是**已认定的主 GND，或网内确有接地芯片脚时才跳过。
+        if n == gnd or _SUPPLY_RE.match(n):
             continue
         members = ops.members(n)
         if len(members) < 2:
@@ -3294,8 +3325,7 @@ def _fix_usb_connector_ground(items, ops, lib, fixes: list[str]) -> None:
     """
     gnd = _gnd_net(ops)
     for it in items:
-        sym = str(it.get("symbol", "")).lower()
-        if not ("conn_01x05" in sym or "usb_micro" in sym or "usb_type" in sym):
+        if not _is_usb_connector(it, lib):
             continue
         ref = it["ref"]
         netnames = [str(n.get("name") or "") for n in ops.nets
@@ -3312,8 +3342,20 @@ def _fix_usb_connector_ground(items, ops, lib, fixes: list[str]) -> None:
                         break
             except Exception:
                 pass
-        if gnd_pin is None and d_p == "3" and d_m == "2":
-            gnd_pin = "5"          # Micro-B / Type-A：1=VBUS 2=D− 3=D+ 4=ID 5=GND
+        if gnd_pin is None:
+            # 符号无 GND 名时：优先取「已在 GND 网且非 D±」的脚，否则按脚数
+            # 取末脚（4 针 USB-C/B 的 4=GND，5 针 Micro-B 的 5=GND）。
+            try:
+                nums = sorted(int(n) for n in lib.pin_names(it["symbol"]))
+            except Exception:
+                nums = []
+            for num in nums:
+                nm = ops.name(f"{ref}:{num}")
+                if nm and _GND_RE.search(nm) and str(num) not in (d_p, d_m):
+                    gnd_pin = str(num)
+                    break
+            if gnd_pin is None and nums and str(max(nums)) not in (d_p, d_m):
+                gnd_pin = str(max(nums))
         if gnd_pin is None:
             continue
         pin = f"{ref}:{gnd_pin}"
@@ -3584,6 +3626,84 @@ def _fix_power_header_return(items, ops, lib, fixes: list[str]) -> None:
         fixes.append(f"{ref}（{it.get('value','')}）两脚同接电源网 {n1}，已把 2 脚改接 {gnd} 形成回流")
 
 
+def _fix_expansion_header_all_power(items, ops, lib, fixes: list[str]) -> None:
+    """多针扩展排针全部脚被并到同一电源网时，重布成「电源/GND/逐脚 IO」。
+
+    LLM 常把 1xN（N≥3）扩展 IO 排针的每个脚都写进 VCC（如 J2:1..20 全在
+    VCC），ERC/四检全绿——脚都接在网上、没有悬空，但整排针没有任何 IO、
+    也没有地，扩展功能完全失效；若用户按图外接，还会把外部信号短到电源。
+    判据不绑定位号与网名：
+      ① 符号 Conn_01xN_Pin，N≥3；② value/desc 含「扩展/IO/expansion」语义
+      且非纯电源口（电源输入/充电/USB 不在内）；③ 所有 N 脚同在一个网；
+      ④ 该网是电源网（含稳压器/USB/电源芯片脚）；⑤ 板上存在 MCU。
+    修法：1 脚留电源、2 脚改 GND，3..N 脚逐脚引出 MCU 的空闲 GPIO。
+    幂等：修后不再全脚同网，规则自然不再命中。
+    """
+    gnd = _gnd_net(ops)
+    if not gnd or lib is None:
+        return
+    mcu = next((it for it in items if _is_mcu_item(it)), None)
+    if not mcu:
+        return
+    try:
+        pin_names = lib.pin_names(mcu.get("symbol", ""))
+    except Exception:
+        return
+    free_io: list[str] = []
+    for pnum, pname in sorted(pin_names.items(), key=lambda kv: int(kv[0])):
+        m = _PORT_GROUP_RE.match(str(pname).strip())
+        if m and not ops.name(f"{mcu['ref']}:{pnum}"):
+            free_io.append(str(pnum))
+    for it in items:
+        sm = re.search(r"Conn_01x(\d+)_Pin", str(it.get("symbol", "")), re.I)
+        if not sm or int(sm.group(1)) < 3:
+            continue
+        n = int(sm.group(1))
+        ref = it["ref"]
+        label = f"{it.get('value','')} {it.get('name','')} {it.get('desc','')}"
+        if re.search(r"电源输入|充电| charger|power in|vbus", label, re.I):
+            continue
+        if not re.search(r"扩展|expansion|\bIO\b|gpio|排针", label, re.I):
+            continue
+        pins = [f"{ref}:{i}" for i in range(1, n + 1)]
+        nets = [ops.name(p) for p in pins]
+        if any(not x for x in nets) or len(set(nets)) != 1:
+            continue
+        power_net = nets[0]
+        if power_net == gnd or not _SUPPLY_RE.match(power_net):
+            continue
+        # 该网必须有真实电源来源，避免把普通信号网误判为电源
+        members = ops.members(power_net)
+        has_source = False
+        by_ref = {x["ref"]: x for x in items}
+        for m in members:
+            mit = by_ref.get(m.partition(":")[0])
+            if not mit:
+                continue
+            msym = str(mit.get("symbol", "")).lower()
+            if ("regulator" in msym or _is_usb_connector(mit, lib)
+                    or "charger" in msym):
+                has_source = True
+                break
+        if not has_source:
+            continue
+        # 重布：1 脚电源、2 脚 GND、其余逐脚引空闲 GPIO（不够就留悬空）
+        ops.attach(pins[1], gnd)
+        assigned = 0
+        for pin in pins[2:]:
+            if assigned >= len(free_io):
+                break
+            pnum = free_io[assigned]
+            netname = _unique_net_name(ops, str(pin_names[int(pnum)]))
+            ops.attach(f"{mcu['ref']}:{pnum}", netname)
+            ops.attach(pin, netname)
+            assigned += 1
+        fixes.append(
+            f"{ref}（{it.get('value','')}）{n} 脚原全接电源网 {power_net}，"
+            f"已重布为 1 脚电源 / 2 脚 {gnd} / 其余 {assigned} 脚引出 MCU GPIO"
+            f"（否则整排针无 IO 无地、外接会短到电源）")
+
+
 def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     """就地修正可检测到的拓扑错误，返回修正说明列表。"""
     items = bom.get("items", [])
@@ -3609,6 +3729,7 @@ def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     _fix_regulator_input(items, ops, symbol_lib, fixes)  # 稳压器 VI 悬空→补输入电源网/接口
     _fix_power_input_connector(items, ops, symbol_lib, fixes)  # 标注 5V 的输入口误接 3.3V 网→回到稳压器输入
     _fix_power_header_return(items, ops, symbol_lib, fixes)  # 2P 电源排针两脚同接电源网→2脚改 GND
+    _fix_expansion_header_all_power(items, ops, symbol_lib, fixes)  # 多针扩展排针全脚同接电源网→重布电源/GND/IO
     _fix_dangling_chip_power(items, ops, symbol_lib, fixes)  # VDD/VBAT/VDDA 悬空或单脚网→并到 3.3V
     _fix_isolated_switch_pins(items, ops, fixes)  # 按键只有一侧接线→另一侧归 GND
     _fix_reset_pullup(items, ops, symbol_lib, fixes)
