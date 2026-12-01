@@ -55,6 +55,8 @@ python -m src.cli "帮我设计一块 Arduino 最小系统板" --mock -i
 python web/server.py            # 然后浏览器打开 http://127.0.0.1:8000
 ```
 
+> **非离线模式报「未安装 openai 库」**：说明启动网页的 Python 与执行 `pip install -r requirements.txt` 的 Python 不是同一个。请在**同一个解释器**下执行 `python -m pip install -r requirements.txt`，再用该解释器启动 `python web/server.py`；或勾选「离线模式」绕过 LLM。
+
 > **修改代码或知识库模板后必须重启网页服务**：`web/server.py` 是常驻进程，Python 模块与内置模板在启动时一次性载入内存；之后只改文件、提交或 push，运行中的网站仍会用旧逻辑/旧模板生成原理图。重启后再用 `python tests/audit_full.py` 做一次五维回归，确认 ERC / 布局 / 安全 / 功能 / 拓扑修复均为 0。
 
 > **排错与通用修复速查**（细节见 `docs/设计报告.docx` 末尾汇总表，不再逐次展开长文）：

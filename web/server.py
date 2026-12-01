@@ -295,7 +295,9 @@ def run_design(prompt: str, mock: bool, autofix: bool, max_fix: int = 2) -> dict
             from src.llm_client import LLMClient
             LLMClient(cfg)               # 仅校验可初始化（依赖/密钥是否就绪）
         except Exception as e:
-            raise RuntimeError(f"LLM 初始化失败：{e}。请修复环境或勾选「离线模式」。") from e
+            raise RuntimeError(
+                f"LLM 初始化失败：{e}。请在启动网页服务的同一 Python 环境中执行 "
+                f"`python -m pip install -r requirements.txt`，或勾选「离线模式」。") from e
     agent = Agent(cfg=cfg, mock=mock)
     bom, netlist, used = agent.design(prompt)
 
