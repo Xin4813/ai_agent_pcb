@@ -65,7 +65,7 @@ python web/server.py            # 然后浏览器打开 http://127.0.0.1:8000
 > | --- | --- |
 > | 后端异常 | 完整堆栈写入 `server_error.log`，前端显示最后一个项目内代码帧 |
 > | UART / CH340G | TX/RX 整对补连并交叉；3.3V 供电时 V3 经 0Ω 并 VCC；BOM 封装/文案同步；USB 口 D± 直连 MCU 串口且无转串口芯片时补 CH340G，D±→UD±、TXD/RXD 交叉回 MCU；4 针 Type-C/Type-B（Conn_01x04_Pin）也识别为 USB 口，D± 自短接或误挂 MCU USB 脚时拆开重接 UD± 并摘掉误接 MCU 脚；排针标称 2×N 但符号实际 1×N 时按符号改为 1×N |
-> | BOOT0 / USB 细节 | BOOT0 只挂 MCU 与排针而无下拉时补 10kΩ 到 GND；Micro-B 的 ID(Pin_4) 误接 DTR/RTS/SWDIO 时悬空（接地是 OTG 主机模式，保留）；USB 符号脚数盖不住网表脚号时升级为 5 脚 Micro-B；CH340G 的 XI/XO 被 5V 电阻偏置时断开 5V 侧，V3 电容跨接 5V 与 3.3V 时把 5V 侧改接 GND |
+> | BOOT0 / USB 细节 | BOOT0 只挂 MCU 与排针而无下拉时补 10kΩ 到 GND；Micro-B 的 ID(Pin_4) 误接 DTR/RTS/SWDIO 时悬空（接地是 OTG 主机模式，保留）；USB 符号脚数盖不住网表脚号时升级为 5 脚 Micro-B；CH340G 的 XI/XO 被 5V 电阻偏置时断开 5V 侧，V3 电容跨接 5V 与 3.3V 时把 5V 侧改接 GND；名为 USB_DP_PULLUP 却把电源上拉到 MCU 空闲 GPIO（网内无 USB D+/UART UD+）时删除该假上拉电阻及幽灵网——CH340G 等桥片内置 D+ 上拉 |
 > | 电源域 | 悬空电源脚并 3.3V；5V 输入口不落在 3.3V 输出网；稳压器 VI 补输入；2P 电源排针两脚同接电源网（无地回流、ERC 查不出）时自动把 2 脚改接 GND；多针扩展排针（≥3 脚）全脚并到同一电源网（整排无 IO 无地、外接短电源）时重布为 1 脚电源 / 2 脚 GND / 其余逐脚引出空闲 GPIO |
 > | LED / 按键 / 无源件 | 限流电阻挪到阳极且保持 GPIO 驱动；GPIO 被上拉电阻拉到电源导致常亮时删上拉电阻；孤立网断头电阻改接 3.3V（用户灯再转 GPIO）；其余单脚孤立电阻删除；按键单脚归 GND |
 > | 晶振 / SWD / USB / ICSP / IO | 短路晶振拆网去重；负载电容公共端网名含 GND 但没并进主地（如 C7_GND）时按成员判定并入 GND；SWD 整对引出；USB GND 归位（4 针口按末脚判 GND）；2×3 ICSP 信号脚已接而 2 脚 VCC / 6 脚 GND 悬空时补接主电源与地（ERC 0 但编程器无供电/回流地，功能自检新增该项）；整组 IO 补排针 |

@@ -3596,6 +3596,87 @@ def _fix_uart_v3_decoupling(items, ops, lib, fixes: list[str]) -> None:
                     f"V3 网 {v3_net}；已将 5V 侧改接 GND，作为 V3 退耦")
 
 
+def _is_usb_dp_pullup_text(text: str) -> bool:
+    """网名/BOM 描述是否明确表达「USB D+ 上拉」。"""
+    s = str(text or "")
+    if not re.search(r"pull|上拉", s, re.I):
+        return False
+    return bool(re.search(
+        r"usb[_+\s-]*d\+|usb_dp|(?:^|[_ ])dp(?:[_ ]|$)|(?:^|[_ ])ud\+", s, re.I))
+
+
+def _fix_bogus_usb_dp_pullup(items, ops, lib, fixes: list[str]) -> None:
+    """删除 USB-UART 桥旁被误接到 MCU GPIO 的「USB D+ 上拉」电阻。
+
+    CH340G/CP210x 等桥片内置 USB D+ 上拉，UD± 应直连 USB 口。LLM 却会生成
+    3V3 ─ R ─ USB_DP_PULLUP ─ MCU GPIO（典型 PA11/PA12），既不是 D+ 上拉，
+    又把空闲 GPIO 永久拉高，ERC/视觉/安全/功能全查不出。
+
+    通用判据（不绑定位号/网名）：
+    1. 网名或电阻描述明确是 USB D+/DP/UD+ 上拉；
+    2. 网内既无 USB 连接器脚，也无 UART 桥的 UD+ 脚；
+    3. 网内恰有一颗电阻和一颗非无源芯片脚，电阻另一端是电源网；
+    4. 板上确有 USB-UART 桥（纯 MCU 直连 USB 时的 D+ 上拉不误伤）。
+    """
+    by_ref = {it["ref"]: it for it in items}
+    uarts = [it for it in items if re.search(
+        r"ch34|cp210|ft232|pl2303|usb[-\s]?uart|usb转串口",
+        " ".join(str(it.get(k, "")) for k in ("value", "name", "symbol", "desc")), re.I)]
+    if not uarts:
+        return
+    usb_refs = {it["ref"] for it in items if _is_usb_connector(it, lib)}
+    ud_pins = set()
+    for uart in uarts:
+        for role in ("UD+", "D+"):
+            ud_pins.update(f"{uart['ref']}:{p}" for p in _p(uart, lib, role))
+
+    def is_res(pin: str) -> bool:
+        return str(by_ref.get(pin.partition(":")[0], {}).get("symbol", "")).lower().startswith(
+            "device:r")
+
+    def is_active(pin: str) -> bool:
+        sym = str(by_ref.get(pin.partition(":")[0], {}).get("symbol", "")).lower()
+        return bool(sym) and not sym.startswith(
+            ("device:r", "device:c", "device:l", "device:led", "device:crystal"))
+
+    for net in list(ops.nets):
+        name = str(net.get("name") or "")
+        if not _is_usb_dp_pullup_text(name):
+            continue
+        pins = set(net["pins"])
+        if len(pins) != 2 or pins & usb_refs or any(
+                p.partition(":")[0] in usb_refs for p in pins):
+            continue
+        if pins & ud_pins:
+            continue
+        res_pins = [p for p in pins if is_res(p)]
+        active_pins = [p for p in pins if is_active(p)]
+        if len(res_pins) != 1 or len(active_pins) != 1:
+            continue
+        rp = res_pins[0]
+        ref, _, num = rp.partition(":")
+        it = by_ref[ref]
+        desc = " ".join(str(it.get(k, "")) for k in ("value", "name", "desc"))
+        if not _is_usb_dp_pullup_text(name) and not _is_usb_dp_pullup_text(desc):
+            continue
+        other = f"{ref}:{'2' if num == '1' else '1'}"
+        other_net = ops.name(other)
+        if not other_net or not _SUPPLY_RE.match(other_net):
+            continue
+        active = active_pins[0]
+        ops.remove_component(ref, [rp, other])
+        # 原网只剩一颗芯片脚，清掉它让 writer 标成标准 no_connect，
+        # 避免留下「USB_DP_PULLUP 只有 U1:32 一个成员」的幽灵网。
+        for p in pins:
+            if not p.startswith(f"{ref}:"):
+                ops.clear_pin(p)
+        items[:] = [x for x in items if x.get("ref") != ref]
+        fixes.append(
+            f"删除 {ref}（{it.get('value','')}）：{name} 原把 {other_net} 上拉到 "
+            f"{active}（并非 USB D+，只会把空闲 GPIO 拉高）；"
+            f"{uarts[0]['ref']} 等 USB-UART 桥内置 D+ 上拉，UD± 应直连 USB 口")
+
+
 def _fix_swd_breakout(items, ops, lib, fixes: list[str]) -> None:
     """网名含 SWDIO/SWCLK 却只挂 MCU 单脚时，新增 4 针 SWD 排针逐脚引出。
 
@@ -3960,6 +4041,7 @@ def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     _fix_usb_id_pin(items, ops, symbol_lib, fixes)  # Micro-B ID 误接 DTR/RTS/GPIO → 悬空
     _fix_uart_osc_bias(items, ops, symbol_lib, fixes)  # XI/XO 被 5V 上拉电阻偏置 → 断开
     _fix_uart_v3_decoupling(items, ops, symbol_lib, fixes)  # V3 电容跨接 5V → 改到 GND
+    _fix_bogus_usb_dp_pullup(items, ops, symbol_lib, fixes)  # 假 USB D+ 上拉接到 MCU GPIO → 删除
     _fix_icsp_power_pins(items, ops, symbol_lib, fixes)  # ICSP 编程口 VCC/GND 悬空 → 补电源/地
     _fix_swd_breakout(items, ops, symbol_lib, fixes)  # SWD 信号只挂单脚 → 加排针引出
     _break_out_missing_io_ports(items, ops, symbol_lib, fixes)  # 整组 IO 漏接 → 加排针逐脚引出

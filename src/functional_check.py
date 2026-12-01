@@ -90,6 +90,15 @@ def _is_normal_float_pin(pin_name: str) -> bool:
     return bool(_NORMAL_FLOAT.search(s))
 
 
+def _is_usb_dp_pullup_text(text: str) -> bool:
+    """网名/BOM 描述是否明确表达「USB D+ 上拉」。"""
+    s = str(text or "")
+    if not re.search(r"pull|上拉", s, re.I):
+        return False
+    return bool(re.search(
+        r"usb[_+\s-]*d\+|usb_dp|(?:^|[_ ])dp(?:[_ ]|$)|(?:^|[_ ])ud\+", s, re.I))
+
+
 def _check_connector_function(items: list, by_ref: dict, pin_net: dict,
                               net_pins: dict, symbol_lib=None) -> tuple[list[str], int]:
     """连接器层面的两类硬错误（ERC / 视觉 / 安全都查不出）：
@@ -135,6 +144,38 @@ def _check_connector_function(items: list, by_ref: dict, pin_net: dict,
             if id_net and not _GND_RE.search(id_net):
                 issues.append(f"USB Micro-B {ref} 的 ID 脚 4 接在 {id_net}；"
                               f"设备模式应悬空（或 OTG 主机模式接 GND）")
+    # 1a2) USB-UART 桥内置 D+ 上拉，不能再把「USB_DP_PULLUP」电阻挂到 MCU GPIO。
+    #     形态：3V3 ─R─ USB_DP_PULLUP ─ MCU 空闲 GPIO（典型 PA11/PA12）。
+    #     它不是 D+ 上拉，只会永久拉高 GPIO；ERC/视觉/安全均视为合法。
+    uarts = [it for it in items if re.search(
+        r"ch34|cp210|ft232|pl2303|usb[-\s]?uart|usb转串口",
+        " ".join(str(it.get(k, "")) for k in ("value", "name", "symbol", "desc")), re.I)]
+    usb_refs = {it["ref"] for it in items
+                if "conn_01x05" in str(it.get("symbol", "")).lower()
+                or "usb" in str(it.get("symbol", "")).lower()}
+    if uarts:
+        for netname, pins in net_pins.items():
+            if not _is_usb_dp_pullup_text(netname):
+                continue
+            if len(pins) != 2:
+                continue
+            if any(ref in usb_refs for ref, _ in pins):
+                continue
+            res = [(ref, num) for ref, num in pins
+                   if str(by_ref.get(ref, {}).get("symbol", "")).lower().startswith("device:r")]
+            if len(res) != 1:
+                continue
+            r, rn = res[0]
+            active = [(ref, num) for ref, num in pins if (ref, num) != (r, rn)]
+            if len(active) != 1:
+                continue
+            on = pin_net.get((r, "2" if rn == "1" else "1"))
+            if on and _SUPPLY_RE.match(on):
+                ar, an = active[0]
+                issues.append(
+                    f"{netname} 把 {on} 经 {r} 上拉到 {ar}:{an}；该网不含 USB D+/UART UD+，"
+                    f"只会把空闲 GPIO 永久拉高（USB-UART 桥已内置 D+ 上拉）")
+                checked += 1
     # 1b) ICSP 2×3 编程口：信号脚已接出、VCC/GND 却完全悬空。
     #     连接器针脚悬空本身合法，ERC/视觉/安全都不报，但编程器插上后
     #     无供电和回流地，烧录完全不可用。判据不绑定位号：6 针排针 +
