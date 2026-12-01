@@ -2811,6 +2811,74 @@ def _fix_reset_pullup(items, ops, lib, fixes: list[str]) -> None:
                 f"（复位按键仍接 GND）")
 
 
+def _fix_active_high_reset_button(items, ops, lib, fixes: list[str]) -> None:
+    """高有效复位（8051 的 RST）按键必须接 VCC，不能接 GND。
+
+    STM32 的 NRST 是低有效：上拉到 VCC、按键按下接地，_fix_reset_pullup 已处理。
+    8051 的 RST 是高有效：上电复位电容接 VCC、下拉电阻接 GND，按键要并到电容
+    两端（RST↔VCC）才能把 RST 拉高复位。LLM 常照搬低有效接法把按键接到 GND，
+    这样按键按下只会把已经是低的 RST 拉得更低，复位永远不生效；ERC 与网表
+    都看不出「有效电平反了」。判据按电气特征而非网名/位号：
+
+      - MCU 有引脚语义名为 RST/RESET（剥掉 KiCad 的 ~{} 反转标记）；
+      - 该网上有电容另一脚接电源、有电阻另一脚接 GND（高有效上电复位）；
+      - 该网上有轻触按键，另一脚却接在 GND。
+
+    满足则把按键另一脚改接电源，形成 RST↔按键↔VCC。
+    """
+    gnd = _gnd_net(ops)
+    supplies = [n["name"] for n in ops.nets
+                if _SUPPLY_RE.match(str(n.get("name") or ""))]
+    if not supplies:
+        return
+    vcc = next((n for n in supplies if str(n).lower() in ("vcc", "5v", "vdd")),
+               supplies[0])
+
+    for it in items:
+        if not _is_mcu_item(it):
+            continue
+        pmap = lib.pin_names(it["symbol"]) if lib else {}
+        rst_pins = [str(num) for num, name in pmap.items()
+                    if re.sub(r"[~{}]", "", str(name)).strip().upper()
+                    in ("RST", "RESET")]
+        if not rst_pins:
+            continue
+        net = ops.name(f"{it['ref']}:{rst_pins[0]}")
+        if not net or _GND_RE.search(net) or _SUPPLY_RE.match(net):
+            continue
+
+        cap_to_supply = False
+        res_to_gnd = False
+        bad_switch = None
+        for pin in list(ops.members(net)):
+            ref, _, num = pin.partition(":")
+            rit = next((x for x in items if x.get("ref") == ref), None)
+            if not rit:
+                continue
+            sym = str(rit.get("symbol", "")).lower()
+            other = f"{ref}:{'2' if num == '1' else '1'}"
+            other_net = ops.name(other) or ""
+            if sym.startswith("device:c") and (
+                    other_net == vcc or _SUPPLY_RE.match(other_net)):
+                cap_to_supply = True
+            if sym.startswith("device:r") and _GND_RE.search(other_net):
+                res_to_gnd = True
+            if (sym.startswith("switch:") and "push" in sym
+                    and _GND_RE.search(other_net)):
+                bad_switch = (ref, other, other_net)
+        if not (cap_to_supply and res_to_gnd and bad_switch):
+            continue
+
+        ref, other, prev = bad_switch
+        ops.attach(other, vcc)
+        sw = next((x for x in items if x.get("ref") == ref), None)
+        if sw is not None:
+            sw["desc"] = "手动复位按键，按下接 VCC 使 RST 变高"
+        fixes.append(
+            f"{ref} 原接在 RST↔{prev}，高有效复位按键按下只会拉低 RST；"
+            f"已改接 RST↔{vcc}（与 {net} 的上电复位电容并联，按下才真正复位）")
+
+
 def _drop_duplicate_ghost_items(items, ops, fixes: list[str]) -> None:
     """删除 BOM 中「网表完全未引用、且与某个已接入元件型号相同」的重复幽灵元件。
 
@@ -4027,6 +4095,7 @@ def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     _fix_dangling_chip_power(items, ops, symbol_lib, fixes)  # VDD/VBAT/VDDA 悬空或单脚网→并到 3.3V
     _fix_isolated_switch_pins(items, ops, fixes)  # 按键只有一侧接线→另一侧归 GND
     _fix_reset_pullup(items, ops, symbol_lib, fixes)
+    _fix_active_high_reset_button(items, ops, symbol_lib, fixes)  # 8051 RST 按键接 VCC 而非 GND
     _fix_led(items, ops, symbol_lib, fixes)
     _fix_mcu_pins(items, ops, symbol_lib, fixes)
     _fix_swd_clock(items, ops, symbol_lib, fixes)

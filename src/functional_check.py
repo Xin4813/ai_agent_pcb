@@ -81,6 +81,58 @@ _NORMAL_FLOAT = re.compile(
     r"n\.c\.?|not\s*connected)", re.I)
 
 
+def _check_active_high_reset_button(items: list, by_ref: dict, pin_net: dict,
+                                    net_pins: dict, symbol_lib=None) -> tuple[list[str], int]:
+    """高有效复位（8051 RST）的按键若接到 GND，按下不会复位。
+
+    低有效 NRST（STM32）按键接 GND 是对的；这里只认「RST 网上同时有
+    电容→电源、电阻→GND」这个高有效上电复位特征，避免把 STM32 误判。
+    """
+    issues: list[str] = []
+    checked = 0
+    for it in items:
+        sym = str(it.get("symbol", "")).lower()
+        if not ("mcu_" in sym or "rf_module" in sym or "stm32f1" in sym):
+            continue
+        names: dict = {}
+        if symbol_lib:
+            try:
+                names = symbol_lib.pin_names(it.get("symbol", ""))
+            except Exception:
+                names = {}
+        rst = [str(n) for n, nm in names.items()
+               if re.sub(r"[~{}]", "", str(nm)).strip().upper() in ("RST", "RESET")]
+        if not rst:
+            continue
+        net = pin_net.get((it["ref"], rst[0]))
+        if not net:
+            continue
+        cap_to_supply = False
+        res_to_gnd = False
+        bad_switch: list[tuple[str, str, str]] = []
+        for ref, num in net_pins.get(net, set()):
+            part = by_ref.get(ref, {})
+            ps = str(part.get("symbol", "")).lower()
+            other = "2" if num == "1" else "1"
+            other_net = pin_net.get((ref, other), "") or ""
+            if ps.startswith("device:c") and (
+                    _SUPPLY_RE.match(other_net) or _VOLTAGE_RE.search(other_net)):
+                cap_to_supply = True
+            if ps.startswith("device:r") and _GND_RE.search(other_net):
+                res_to_gnd = True
+            if (ps.startswith("switch:") and "push" in ps
+                    and _GND_RE.search(other_net)):
+                bad_switch.append((ref, other, other_net))
+        if not (cap_to_supply and res_to_gnd):
+            continue
+        checked += 1
+        for ref, _other, other_net in bad_switch:
+            issues.append(
+                f"{ref} 是高有效复位按键却接在 RST({net})↔{other_net}，"
+                f"按下只会拉低 RST，无法复位；应接 RST↔VCC（与复位电容并联）")
+    return issues, checked
+
+
 def _is_normal_float_pin(pin_name: str) -> bool:
     s = str(pin_name).strip()
     # KiCad 反转信号写成 ~{DSR} / ~RI，先剥掉 ~ 与花括号再判定
@@ -388,6 +440,12 @@ def check_functional(bom: dict, netlist: dict, symbol_lib=None) -> dict:
     lv_issues, lv_checked = _check_icl7660_lv(items, by_ref, pin_net, net_pins, symbol_lib)
     issues.extend(lv_issues)
     checked += lv_checked
+
+    # 4c) 8051 这类高有效 RST：按键接 GND 时按下去不会复位，ERC/网表都查不出。
+    rst_issues, rst_checked = _check_active_high_reset_button(
+        items, by_ref, pin_net, net_pins, symbol_lib)
+    issues.extend(rst_issues)
+    checked += rst_checked
 
     # 5) LED 阴阳极不能同网（短路）
     leds: list[dict] = []
