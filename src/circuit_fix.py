@@ -1587,17 +1587,45 @@ def _fix_mcu_pins(items, ops, lib, fixes):
             if ops.name(pin) is None and v33:
                 ops.attach(pin, v33)
                 fixes.append(f"补 {mcu_ref} 的 {name} 脚（{p}）接到 {v33}")
+    by_ref = {it["ref"]: it for it in items}
+    gnd = _gnd_net(ops)
     for p in _p(mcu, lib, "BOOT0"):
         pin = f"{mcu_ref}:{p}"
-        if ops.name(pin) is None:
+        cur = ops.name(pin)
+        if cur is None:
             # 必须新建独立电阻，不能复用已有电阻（会把原网络抢走）
             ref = _add_ref(items, "R")
             items.append({"ref": ref, "name": "电阻 10kΩ（BOOT0 下拉）", "value": "10k",
                           "qty": 1, "symbol": "Device:R", "footprint": ""})
             ops.attach(pin, "BOOT0")
             ops.attach(f"{ref}:1", "BOOT0")
-            ops.attach(f"{ref}:2", "GND")
+            ops.attach(f"{ref}:2", gnd)
             fixes.append(f"新增 {ref}（10kΩ）作为 {mcu_ref} 的 BOOT0 下拉")
+            continue
+        # BOOT0 只挂在 MCU 和一个调试/启动排针之间时仍然悬空，按键或调试器
+        # 不驱动就会随机进系统存储器。补 10k 下拉，但不碰已接到电源/已有
+        # 下拉电阻的设计。
+        if _net_voltage_class(items, ops, lib, cur) != "unknown":
+            continue
+        has_pulldown = False
+        for member in ops.members(cur):
+            pref, _, num = member.partition(":")
+            it = by_ref.get(pref)
+            if not it or not str(it.get("symbol", "")).lower().startswith("device:r"):
+                continue
+            other = "2" if num == "1" else "1"
+            if ops.name(f"{pref}:{other}") == gnd:
+                has_pulldown = True
+                break
+        if has_pulldown:
+            continue
+        ref = _add_ref(items, "R")
+        items.append({"ref": ref, "name": "电阻 10kΩ（BOOT0 下拉）", "value": "10k",
+                      "qty": 1, "symbol": "Device:R", "footprint": ""})
+        ops.attach(f"{ref}:1", cur)
+        ops.attach(f"{ref}:2", gnd)
+        fixes.append(f"新增 {ref}（10kΩ）作为 {mcu_ref} 的 BOOT0 下拉"
+                     f"（原网 {cur} 只有 MCU/排针，无下拉会误进 bootloader）")
 
 
 def _shorten_connector_net_names(ops):
@@ -2063,7 +2091,8 @@ def _net_voltage_class(items, ops, lib, net_name: str) -> str:
     if re.search(r"(?:\b5v\b|\+5\b|vbus|usb5)", net_name, re.I):
         return "5v"
     by_ref = {it["ref"]: it for it in items}
-    for pin in ops.members(net_name):
+    members = ops.members(net_name)
+    for pin in members:
         ref, _, num = pin.partition(":")
         it = by_ref.get(ref)
         if not it:
@@ -2076,9 +2105,22 @@ def _net_voltage_class(items, ops, lib, net_name: str) -> str:
                     return "3v3"
                 if abs(v - 5.0) < 0.5:
                     return "5v"
+            # 3.3V LDO 的输入脚所在网按 5V 处理（VCC/VBUS 这类网名不一定
+            # 带 5v 字样），否则 XI/XO 的 5V 偏置、V3 跨接 5V 都识别不到。
+            vi = _p(it, lib, "VI") or _p(it, lib, "VIN")
+            if v is not None and abs(v - 3.3) < 0.2 and num in vi:
+                return "5v"
         if _is_mcu_item(it) and any(num in _p(it, lib, n)
                                     for n in ("VDD", "VDDA", "VBAT")):
             return "3v3"
+        if _is_usb_connector(it, lib) and lib:
+            try:
+                if any(re.search(r"vbus|vcc", str(nm), re.I)
+                       for p, nm in lib.pin_names(it["symbol"]).items()
+                       if str(p) == num):
+                    return "5v"
+            except Exception:
+                pass
     return "unknown"
 
 
@@ -3316,6 +3358,41 @@ def _fix_icsp_power_pins(items, ops, lib, fixes: list[str]) -> None:
                          f"已接 {target}（否则编程器无供电/回流地，无法烧录）")
 
 
+def _fix_usb_connector_pin_count(items, ops, lib, fixes: list[str]) -> None:
+    """USB 连接器符号脚数少于网表实际使用的脚号时，升级为 Micro-B 五脚符号。
+
+    典型情况：BOM 写 `Conn_01x02_Pin`，网表却用了 `J2:3` 作 USB D+。
+    绘图器会按符号过滤掉不存在的 pin3，于是权威网表里 D+ 只剩芯片单脚，
+    图上也没有 D+ 标签——五维审计仍可能全绿。按「USB 语义 + 超范围脚号」
+    通用升级，不绑定位号。
+    """
+    if not lib:
+        return
+    for it in items:
+        if not _is_usb_connector(it, lib):
+            continue
+        try:
+            nums = {str(n) for n in lib.pin_names(it["symbol"])}
+        except Exception:
+            continue
+        if not nums or len(nums) >= 5:
+            continue
+        max_pin = max((int(n) for n in nums if str(n).isdigit()), default=0)
+        used = set()
+        for net in ops.nets:
+            used.update(p.split(":", 1)[1] for p in net["pins"]
+                        if p.startswith(it["ref"] + ":") and ":" in p)
+        if not any(str(n).isdigit() and int(n) > max_pin for n in used) and len(nums) >= 3:
+            continue
+        old = it["symbol"]
+        it["symbol"] = "Connector:Conn_01x05_Pin"
+        it["value"] = "USB_Micro-B"
+        it["name"] = "USB 接口（Micro-B）"
+        it["desc"] = "USB 5V/D+/D− 输入"
+        fixes.append(f"USB 连接器 {it['ref']} 原符号 {old} 只有 {len(nums)} 脚，"
+                     f"网表却用到 {sorted(used)}；已升级为 5 脚 Micro-B 符号")
+
+
 def _fix_usb_connector_ground(items, ops, lib, fixes: list[str]) -> None:
     """接了 USB D± 的连接器，GND 脚必须真的接到 GND 网。
 
@@ -3381,6 +3458,142 @@ def _fix_usb_connector_ground(items, ops, lib, fixes: list[str]) -> None:
             it["desc"] = "USB 5V/D+/D− 输入"
             fixes.append(f"连接器 {ref} 标注为「SWD 调试口」却实际接 USB D±，"
                          f"已更正为 USB 连接器标注")
+
+
+def _fix_usb_id_pin(items, ops, lib, fixes: list[str]) -> None:
+    """Micro-B 的 ID 脚不能当普通 GPIO/握手线用。
+
+    LLM 常把 5 脚 Micro-B 的第 4 脚（ID）接到 CH340G 的 DTR/RTS，甚至接到
+    MCU 的 SWDIO/SWCLK。普通设备模式下 ID 应悬空（接 GND 是 OTG 主机模式，
+    这里不动），接成信号线会让 USB ID 被误驱动，也可能影响调试口。
+    判据：5 针 USB + D± 在 2/3 + 5 脚为 GND，符合 Micro-B 脚序才处理。
+    """
+    for it in items:
+        if not _is_usb_connector(it, lib):
+            continue
+        ref = it["ref"]
+        nums: list[str] = []
+        if lib:
+            try:
+                nums = [str(n) for n in lib.pin_names(it["symbol"])]
+            except Exception:
+                nums = []
+        if len(nums) != 5:
+            continue
+        d_p, d_m = _usb_data_pins(it, lib)
+        if {d_p, d_m} != {"2", "3"}:
+            continue
+        gnd_pin = None
+        if lib:
+            try:
+                for num, nm in lib.pin_names(it["symbol"]).items():
+                    if re.search(r"gnd|ground|vss", str(nm), re.I):
+                        gnd_pin = str(num)
+                        break
+            except Exception:
+                pass
+        gnd_pin = gnd_pin or "5"
+        if not _GND_RE.search(ops.name(f"{ref}:{gnd_pin}") or ""):
+            continue                      # 不确定脚序，避免误伤 USB-A/Type-C
+
+        id_pin = None
+        if lib:
+            try:
+                for num, nm in lib.pin_names(it["symbol"]).items():
+                    if str(nm).strip().strip("~{}").upper() == "ID":
+                        id_pin = str(num)
+                        break
+            except Exception:
+                pass
+        id_pin = id_pin or "4"
+        if id_pin in (d_p, d_m, gnd_pin):
+            continue
+        full = f"{ref}:{id_pin}"
+        cur = ops.name(full)
+        if not cur or _GND_RE.search(cur):
+            continue                      # 悬空/主机模式接地都合法
+        others = sorted(p for p in ops.members(cur) if p != full)
+        ops.clear_pin(full)               # writer 会按规范打 no_connect
+        fixes.append(
+            f"USB Micro-B {ref} 的 ID 脚 {id_pin} 原接 {cur}（{', '.join(others) or '空网'}），"
+            f"设备模式应悬空；已断开（不再把 ID 当 DTR/RTS/GPIO 使用）")
+
+
+def _fix_uart_osc_bias(items, ops, lib, fixes: list[str]) -> None:
+    """UART 晶振脚 XI/XO 不能被 5V 电阻偏置。
+
+    12MHz 晶振回路里 XI/XO 只能接晶振与 pF 负载电容。LLM 会把「USB 转串口
+    上拉电阻」从 VBUS/5V 接到 XI/XO，等于给 3.3V 芯片的振荡脚灌 5V，轻则
+    不起振、重则损坏。这里只摘掉 5V 侧，不改晶振/电容侧。
+    """
+    by_ref = {it["ref"]: it for it in items}
+    for uart in items:
+        ident = " ".join(str(uart.get(k, "")) for k in ("value", "name", "symbol"))
+        if not re.search(r"ch34|cp210|ft232|pl2303|usb[-\s]?uart|usb转串口", ident, re.I):
+            continue
+        ur = uart["ref"]
+        osc_pins: list[str] = []
+        for role in ("XI", "XO"):
+            osc_pins.extend(_p(uart, lib, role))
+        if not osc_pins:
+            osc_pins = ["7", "8"]         # CH340G/CP210x 常见脚位回退
+        for op in osc_pins:
+            net = ops.name(f"{ur}:{op}")
+            if not net:
+                continue
+            for pin in list(ops.members(net)):
+                pref, _, num = pin.partition(":")
+                it = by_ref.get(pref)
+                if not it or not str(it.get("symbol", "")).lower().startswith("device:r"):
+                    continue
+                other_num = "2" if num == "1" else "1"
+                other_pin = f"{pref}:{other_num}"
+                other_net = ops.name(other_pin)
+                if not other_net:
+                    continue
+                if _net_voltage_class(items, ops, lib, other_net) != "5v":
+                    continue
+                ops.clear_pin(other_pin)
+                fixes.append(
+                    f"{pref}（{it.get('value','')}）的 {other_num} 脚原接 5V 网 {other_net}，"
+                    f"与 {ur}:{op} 构成晶振偏置；已断开该 5V 侧")
+
+
+def _fix_uart_v3_decoupling(items, ops, lib, fixes: list[str]) -> None:
+    """CH340G 的 V3 退耦电容不能跨接 5V 与 3.3V。
+
+    V3 是内部 3.3V LDO 旁路点（或 3.3V 供电时的等电位点），其 100nF 必须
+    一端接 V3、另一端接 GND。LLM 有时把 C 画成 VBUS↔V3，既没有给 V3 退耦，
+    又在 5V 与 3.3V 之间搭了交流通路。这里只挪电容的 5V 侧到 GND。
+    """
+    gnd = _gnd_net(ops)
+    for uart in items:
+        ident = " ".join(str(uart.get(k, "")) for k in ("value", "name", "symbol"))
+        if not re.search(r"ch34|cp210|ft232|pl2303|usb[-\s]?uart|usb转串口", ident, re.I):
+            continue
+        v3p = next(iter(_p(uart, lib, "V3")), None)
+        if not v3p:
+            continue
+        v3_net = ops.name(f"{uart['ref']}:{v3p}")
+        if not v3_net:
+            continue
+        for it in items:
+            sym = str(it.get("symbol", "")).lower()
+            if not (sym.startswith("device:c") or "cap" in sym
+                    or "电容" in str(it.get("name", ""))):
+                continue
+            for p, other in (("1", "2"), ("2", "1")):
+                if ops.name(f"{it['ref']}:{p}") != v3_net:
+                    continue
+                other_net = ops.name(f"{it['ref']}:{other}")
+                if not other_net:
+                    continue
+                if _net_voltage_class(items, ops, lib, other_net) != "5v":
+                    continue
+                ops.attach(f"{it['ref']}:{other}", gnd)
+                fixes.append(
+                    f"{it['ref']}（{it.get('value','')}）原跨接 5V 网 {other_net} 与 "
+                    f"V3 网 {v3_net}；已将 5V 侧改接 GND，作为 V3 退耦")
 
 
 def _fix_swd_breakout(items, ops, lib, fixes: list[str]) -> None:
@@ -3737,12 +3950,16 @@ def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     _fix_mcu_pins(items, ops, symbol_lib, fixes)
     _fix_swd_clock(items, ops, symbol_lib, fixes)
     _fix_uart_symbol(items, ops, symbol_lib, fixes)   # 先纠正型号/符号错配，再让 _fix_usb 补晶振
+    _fix_usb_connector_pin_count(items, ops, symbol_lib, fixes)  # USB 符号脚数不覆盖网表脚号→升级
     _ensure_usb_uart_bridge(items, ops, symbol_lib, fixes)  # USB D± 直连 MCU 串口→补 CH340G
     _split_shared_crystal(items, ops, symbol_lib, fixes)  # 两芯片共用晶振→拆分，MCU 改用悬空的那颗
     _fix_usb(items, ops, symbol_lib, fixes)
     _fix_uart_missing_link(items, ops, symbol_lib, fixes)  # TXD/RXD 整对漏接→补到 MCU USART 脚
     _fix_uart_txrx_cross(items, ops, symbol_lib, fixes)  # TXD/RXD 与 MCU TX/RX 直连→对调
     _fix_usb_connector_ground(items, ops, symbol_lib, fixes)  # USB 口 GND 悬空 → 补地
+    _fix_usb_id_pin(items, ops, symbol_lib, fixes)  # Micro-B ID 误接 DTR/RTS/GPIO → 悬空
+    _fix_uart_osc_bias(items, ops, symbol_lib, fixes)  # XI/XO 被 5V 上拉电阻偏置 → 断开
+    _fix_uart_v3_decoupling(items, ops, symbol_lib, fixes)  # V3 电容跨接 5V → 改到 GND
     _fix_icsp_power_pins(items, ops, symbol_lib, fixes)  # ICSP 编程口 VCC/GND 悬空 → 补电源/地
     _fix_swd_breakout(items, ops, symbol_lib, fixes)  # SWD 信号只挂单脚 → 加排针引出
     _break_out_missing_io_ports(items, ops, symbol_lib, fixes)  # 整组 IO 漏接 → 加排针逐脚引出

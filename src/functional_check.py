@@ -128,6 +128,13 @@ def _check_connector_function(items: list, by_ref: dict, pin_net: dict,
                           f"USB 无回流地，转串口/供电回路不成立")
         elif not _GND_RE.search(gnd_net):
             issues.append(f"USB 连接器 {ref} 的 GND 脚 {gnd_pin} 接在 {gnd_net} 而非 GND")
+        # Micro-B 脚序确定时，ID(Pin_4) 只能悬空或接 GND（OTG 主机模式）。
+        # 接到 DTR/RTS/SWDIO 等信号线会让 ID 被误驱动，ERC/视觉都不报。
+        if gnd_pin == "5" and names[4] and _GND_RE.search(names[4]):
+            id_net = names[3]
+            if id_net and not _GND_RE.search(id_net):
+                issues.append(f"USB Micro-B {ref} 的 ID 脚 4 接在 {id_net}；"
+                              f"设备模式应悬空（或 OTG 主机模式接 GND）")
     # 1b) ICSP 2×3 编程口：信号脚已接出、VCC/GND 却完全悬空。
     #     连接器针脚悬空本身合法，ERC/视觉/安全都不报，但编程器插上后
     #     无供电和回流地，烧录完全不可用。判据不绑定位号：6 针排针 +
