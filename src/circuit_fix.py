@@ -3039,6 +3039,84 @@ def _reattach_orphan_ground_pins(items, ops, fixes: list[str], lib=None) -> None
             f"{ref} 的地脚从孤立网 {net['name']} 归位到 {real['name']}")
 
 
+def _fix_8051_p0_pullups(items, ops, lib, fixes: list[str]) -> None:
+    """8051 的 P0 是开漏/高阻口，作 GPIO 引出时必须上拉到 VCC。
+
+    P0 与 P1/P2/P3 不同：写 1 时内部 MOS 管截止，引脚只能靠外部上拉才能
+    输出高电平或读回高电平。典型最小系统把 P0 经 8P 排针引出当 GPIO，
+    若没有上拉，网表/ERC/视觉全绿，但 P0 永远无法稳定输出高，属于真实
+    功能错误。判据按符号引脚语义而非网名/位号：
+
+      - MCU 存在 P0.x / P0.x/ADx 引脚；
+      - 该脚已接到非电源/非 GND 网；
+      - 该网没有其它电阻的另一端接在 VCC 等电源网上。
+
+    满足则新增 10kΩ 上拉电阻。若设计已带排阻/上拉则跳过，不重复添加。
+    """
+    if not lib:
+        return
+    by_ref = {it.get("ref", ""): it for it in items}
+
+    def norm(name) -> str:
+        return re.sub(r"[~{}]", "", str(name)).replace("_", "").strip().upper()
+
+    for it in items:
+        try:
+            pmap = lib.pin_names(it.get("symbol", ""))
+        except Exception:
+            continue
+        if not pmap:
+            continue
+        p0_pins = []
+        for num, name in pmap.items():
+            nm = norm(name)
+            if re.match(r"^P0\.\d+(?:/AD\d+)?$", nm):
+                p0_pins.append((str(num), nm))
+        if not p0_pins:
+            continue
+        vcc_pins = [str(num) for num, name in pmap.items()
+                    if norm(name) in ("VCC", "VDD", "V_{CC}")]
+        vcc = ops.name(f"{it['ref']}:{vcc_pins[0]}") if vcc_pins else None
+        if not vcc or _GND_RE.search(vcc) or _SUPPLY_RE.match(vcc) is None:
+            for n in ops.nets:
+                if _SUPPLY_RE.match(str(n.get("name") or "")) and not _GND_RE.search(str(n.get("name") or "")):
+                    vcc = n["name"]
+                    break
+        if not vcc or _GND_RE.search(vcc):
+            continue
+
+        handled: set[str] = set()
+        for num, nm in p0_pins:
+            net = ops.name(f"{it['ref']}:{num}")
+            if (not net or net in handled or _GND_RE.search(net)
+                    or _SUPPLY_RE.match(net)):
+                continue
+            has_pullup = False
+            for member in ops.members(net):
+                r, _, n = member.partition(":")
+                rit = by_ref.get(r)
+                if not rit or not str(rit.get("symbol", "")).lower().startswith("device:r"):
+                    continue
+                other = "2" if n == "1" else "1"
+                on = ops.name(f"{r}:{other}")
+                if on and not _GND_RE.search(on) and (
+                        on == vcc or _SUPPLY_RE.match(on)):
+                    has_pullup = True
+                    break
+            if has_pullup:
+                continue
+            ref = _add_ref(items, "R")
+            items.append({"ref": ref, "name": f"电阻 10kΩ（P0 上拉，{nm}）",
+                          "value": "10k", "qty": 1, "symbol": "Device:R",
+                          "footprint": ""})
+            ops.attach(f"{ref}:1", net)
+            ops.attach(f"{ref}:2", vcc)
+            handled.add(net)
+            fixes.append(
+                f"新增 {ref}（10kΩ）把 {it['ref']} 的 {num}({nm}) 上拉到 {vcc}"
+                f"——8051 P0 为开漏，排针作 GPIO 时无上拉无法输出高电平")
+
+
 def _fix_crystal_load_caps(items, ops, lib, fixes: list[str]) -> None:
     """给缺少 pF 负载电容的晶振网补电容，优先复用「断头」pF 电容。
 
@@ -4098,6 +4176,7 @@ def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     _fix_active_high_reset_button(items, ops, symbol_lib, fixes)  # 8051 RST 按键接 VCC 而非 GND
     _fix_led(items, ops, symbol_lib, fixes)
     _fix_mcu_pins(items, ops, symbol_lib, fixes)
+    _fix_8051_p0_pullups(items, ops, symbol_lib, fixes)  # 8051 P0 开漏，GPIO 引出必须上拉
     _fix_swd_clock(items, ops, symbol_lib, fixes)
     _fix_uart_symbol(items, ops, symbol_lib, fixes)   # 先纠正型号/符号错配，再让 _fix_usb 补晶振
     _fix_usb_connector_pin_count(items, ops, symbol_lib, fixes)  # USB 符号脚数不覆盖网表脚号→升级

@@ -332,6 +332,63 @@ def _check_connector_function(items: list, by_ref: dict, pin_net: dict,
     return issues, checked
 
 
+def _check_8051_p0_pullups(items: list, by_ref: dict, pin_net: dict,
+                           net_pins: dict, symbol_lib=None) -> tuple[list, int]:
+    """8051 P0 开漏口作 GPIO 引出时必须有外部上拉（ERC/网表均看不出）。"""
+    issues: list[str] = []
+    checked = 0
+    if not symbol_lib:
+        return issues, checked
+
+    def norm(name) -> str:
+        return re.sub(r"[~{}]", "", str(name)).replace("_", "").strip().upper()
+
+    for it in items:
+        try:
+            pmap = symbol_lib.pin_names(it.get("symbol", ""))
+        except Exception:
+            continue
+        if not pmap:
+            continue
+        p0_pins = [(str(num), norm(name)) for num, name in pmap.items()
+                   if re.match(r"^P0\.\d+(?:/AD\d+)?$", norm(name))]
+        if not p0_pins:
+            continue
+        vcc_pins = [str(num) for num, name in pmap.items()
+                    if norm(name) in ("VCC", "VDD", "V_{CC}")]
+        vcc = pin_net.get((it.get("ref", ""), vcc_pins[0])) if vcc_pins else None
+        if not vcc and vcc_pins:
+            vcc = next((n for n in net_pins
+                        if _SUPPLY_RE.match(n) and not _GND_RE.search(n)), None)
+        if not vcc or _GND_RE.search(vcc):
+            continue
+
+        checked += 1
+        seen: set[str] = set()
+        for num, nm in p0_pins:
+            net = pin_net.get((it.get("ref", ""), num))
+            if (not net or net in seen or _GND_RE.search(net)
+                    or _SUPPLY_RE.match(net)):
+                continue
+            seen.add(net)
+            has_pullup = False
+            for r, n in net_pins.get(net, ()):
+                rit = by_ref.get(r, {})
+                if not str(rit.get("symbol", "")).lower().startswith("device:r"):
+                    continue
+                other = "2" if str(n) == "1" else "1"
+                on = pin_net.get((r, other))
+                if on and not _GND_RE.search(on) and (
+                        on == vcc or _SUPPLY_RE.match(on)):
+                    has_pullup = True
+                    break
+            if not has_pullup:
+                issues.append(
+                    f"{it['ref']} 的 {num}({nm}) 已在 {net} 上接出，但无上拉到 {vcc}"
+                    f"——8051 P0 为开漏，作 GPIO 时无法可靠输出/读回高电平")
+    return issues, checked
+
+
 def check_functional(bom: dict, netlist: dict, symbol_lib=None) -> dict:
     """检查真正的功能性硬错误，返回结构化结果。"""
     issues: list[str] = []
@@ -446,6 +503,12 @@ def check_functional(bom: dict, netlist: dict, symbol_lib=None) -> dict:
         items, by_ref, pin_net, net_pins, symbol_lib)
     issues.extend(rst_issues)
     checked += rst_checked
+
+    # 4d) 8051 P0 开漏：已引出到排针却无上拉时，网表/ERC/视觉全绿也无法输出高。
+    p0_issues, p0_checked = _check_8051_p0_pullups(
+        items, by_ref, pin_net, net_pins, symbol_lib)
+    issues.extend(p0_issues)
+    checked += p0_checked
 
     # 5) LED 阴阳极不能同网（短路）
     leds: list[dict] = []
