@@ -3539,6 +3539,51 @@ def _sync_connector_value_to_symbol(items, lib, fixes: list[str]) -> None:
         fixes.append(f"{it['ref']} 标称 {value} 与符号 {n} 脚不符，已改为 {new}")
 
 
+def _fix_power_header_return(items, ops, lib, fixes: list[str]) -> None:
+    """2 针电源排针两脚被并到同一电源网时，把第 2 脚改接 GND。
+
+    LLM 常把标注「5V / 电源输入 / VCC」的 2P 排针两脚都写进电源网
+    （如 J2:1、J2:2 同在 5V），ERC/四检全绿，但这样没有地回流，
+    外部设备根本无法从该接口取电。判据不绑定位号与网名：
+    ① 符号为 Conn_01x02_Pin；② value/desc 含电源语义且非纯信号（SWD/TX/RX 等）；
+    ③ 1、2 脚同在某一网；④ 该网是电源网（含稳压器输入/输出或 USB VBUS）；
+    ⑤ 板上已存在 GND。满足则把 2 脚迁到 GND，保留 1 脚供电。
+    """
+    gnd = _gnd_net(ops)
+    if not gnd:
+        return
+    sig_re = re.compile(r"swd|tx|rx|uart|signal|信号|调试|数据", re.I)
+    pwr_re = re.compile(r"(?:^|[^a-z])(?:5v|vcc|vbus|vin|3v3|\+?5\s*v)(?:$|[^a-z])|电源|power|输入", re.I)
+    for it in items:
+        sym = str(it.get("symbol", ""))
+        if not re.search(r"Conn_01x02_Pin", sym, re.I):
+            continue
+        ref = it["ref"]
+        label = f"{it.get('value','')} {it.get('name','')} {it.get('desc','')}"
+        if sig_re.search(label) or not pwr_re.search(label):
+            continue
+        n1, n2 = ops.name(f"{ref}:1"), ops.name(f"{ref}:2")
+        if not n1 or n1 != n2 or n1 == gnd:
+            continue
+        # 该网必须是真实电源网：成员含稳压器或 USB 口的电源脚
+        members = ops.members(n1)
+        has_source = False
+        for m in members:
+            mref = m.partition(":")[0]
+            mit = next((x for x in items if x.get("ref") == mref), None)
+            if not mit:
+                continue
+            msym = str(mit.get("symbol", "")).lower()
+            mval = str(mit.get("value", "")).lower()
+            if "regulator" in msym or "usb" in msym or re.fullmatch(r"5v|vcc|vbus|vin|3v3|\+?5\s*v", mval):
+                has_source = True
+                break
+        if not has_source:
+            continue
+        ops.attach(f"{ref}:2", gnd)
+        fixes.append(f"{ref}（{it.get('value','')}）两脚同接电源网 {n1}，已把 2 脚改接 {gnd} 形成回流")
+
+
 def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     """就地修正可检测到的拓扑错误，返回修正说明列表。"""
     items = bom.get("items", [])
@@ -3563,6 +3608,7 @@ def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     _fix_power(items, ops, symbol_lib, fixes)
     _fix_regulator_input(items, ops, symbol_lib, fixes)  # 稳压器 VI 悬空→补输入电源网/接口
     _fix_power_input_connector(items, ops, symbol_lib, fixes)  # 标注 5V 的输入口误接 3.3V 网→回到稳压器输入
+    _fix_power_header_return(items, ops, symbol_lib, fixes)  # 2P 电源排针两脚同接电源网→2脚改 GND
     _fix_dangling_chip_power(items, ops, symbol_lib, fixes)  # VDD/VBAT/VDDA 悬空或单脚网→并到 3.3V
     _fix_isolated_switch_pins(items, ops, fixes)  # 按键只有一侧接线→另一侧归 GND
     _fix_reset_pullup(items, ops, symbol_lib, fixes)
