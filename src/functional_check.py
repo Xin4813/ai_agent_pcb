@@ -473,6 +473,61 @@ def _check_8051_p0_pullups(items: list, by_ref: dict, pin_net: dict,
     return issues, checked
 
 
+def _check_uart_usb_net_names(items: list, by_ref: dict, pin_net: dict,
+                              net_pins: dict, symbol_lib=None) -> tuple[list[str], int]:
+    """串口 TXD/RXD 网被误标成 USB_D± 时报错（网名语义颠倒，四检全绿）。"""
+    if symbol_lib is None:
+        return [], 0
+    issues: list[str] = []
+    usb_refs = {it["ref"] for it in items
+                if "connector" in str(it.get("symbol", "")).lower()
+                and re.search(r"usb", str(it.get("symbol", "")), re.I)}
+    uarts = [it for it in items
+             if re.search(r"ch34|cp210|ft232|pl2303|usb[-\s]?uart|usb转串口",
+                          " ".join(str(it.get(k, "")) for k in
+                                   ("value", "name", "symbol", "desc")), re.I)]
+    if not uarts:
+        return [], 0
+    def norm(name) -> str:
+        return re.sub(r"[~{}]", "", str(name)).replace("_", "").strip().upper()
+
+    def pin_nums(pmap: dict, *wanted: str) -> set[str]:
+        out = set()
+        for num, nm in pmap.items():
+            if norm(nm) in wanted:
+                out.add(str(num))
+        return out
+
+    pmap_by_ref: dict[str, dict] = {}
+    for it in uarts:
+        try:
+            pmap_by_ref[it["ref"]] = symbol_lib.pin_names(it["symbol"])
+        except Exception:
+            return [], 0
+    checked = 0
+    for name, pins in net_pins.items():
+        if not re.search(r"usb[_+\s-]*d[+-]|(?:^|[_ ])d[+-](?:_2)?$", name, re.I):
+            continue
+        checked += 1
+        if any(r in usb_refs for r, _n in pins):
+            continue
+        if any((ref, p) in pins for ref, pmap in pmap_by_ref.items()
+               for p in pin_nums(pmap, "UD+", "UD-", "D+", "D-")):
+            continue
+        for ref, pmap in pmap_by_ref.items():
+            got = None
+            for role, key in (("TXD", "TXD"), ("RXD", "RXD")):
+                nums = pin_nums(pmap, key)
+                if nums and any((ref, p) in pins for p in nums):
+                    got = role
+                    break
+            if got:
+                issues.append(f"串口网 {name} 内含 {ref} 的 {got} 信号，"
+                              f"却被标成 USB 差分线网名（应为 UART_{got}，"
+                              f"标准 USB_D± 留给真正的 USB 口）")
+    return issues, checked
+
+
 def check_functional(bom: dict, netlist: dict, symbol_lib=None) -> dict:
     """检查真正的功能性硬错误，返回结构化结果。"""
     issues: list[str] = []
@@ -599,6 +654,12 @@ def check_functional(bom: dict, netlist: dict, symbol_lib=None) -> dict:
         items, by_ref, pin_net, net_pins, symbol_lib)
     issues.extend(cap_issues)
     checked += cap_checked
+
+    # 4f) 串口 TXD/RXD 网被误标成 USB_D±（网名颠倒，四检全绿但严重误导读图）
+    nn_issues, nn_checked = _check_uart_usb_net_names(
+        items, by_ref, pin_net, net_pins, symbol_lib)
+    issues.extend(nn_issues)
+    checked += nn_checked
 
     # 5) LED 阴阳极不能同网（短路）
     leds: list[dict] = []

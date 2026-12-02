@@ -2672,6 +2672,77 @@ def _fix_uart_txrx_cross(items, ops, lib, fixes: list[str]) -> None:
                 f"TXD→{b_pin}、RXD→{a_pin}")
 
 
+def _fix_uart_usb_net_names(items, ops, lib, fixes: list[str]) -> None:
+    """UART 桥的 TXD/RXD 网被误标成 USB_D± → 改为 UART_TXD/UART_RXD。
+
+    LLM 常把「USB 转串口」链路里 CH340G 的 TXD/RXD 命名为 `USB_D-`/`USB_D+`，
+    而真正的 USB 差分线（J1:D± ↔ U3:UD±）只能叫 `USB_D-_2`/`USB_D+_2`。
+    电气连接完全正确（TXD↔MCU RX、RXD↔MCU TX 交叉也对），ERC/视觉/安全/
+    功能全绿，但网名语义颠倒：读图者会以为 ESP32 的 UART 脚直接接了 USB
+    差分线，真正的 USB 差分线反而成了「第二路」。
+
+    判据（按引脚语义，不绑定位号）：某网名含 USB D± 语义，网内没有 USB 连接器
+    脚、也没有 UART 桥的 UD± 脚，却含 UART 桥的 TXD/RXD 脚——即串口网占了
+    差分线的名字。改名为 UART_TXD/UART_RXD，把标准 USB_D± 让给真正的差分网。
+    """
+    if lib is None:
+        return
+    by_ref = {it["ref"]: it for it in items}
+    usb_refs = {it["ref"] for it in items if _is_usb_connector(it, lib)}
+    for net in list(ops.nets):
+        name = str(net.get("name") or "")
+        if not re.search(r"usb[_+\s-]*d[+-]|(?:^|[_ ])d[+-](?:_2)?$", name, re.I):
+            continue
+        pins = set(net["pins"])
+        # 真正的 USB 差分网：含连接器脚或桥片 UD±，绝不动
+        if any(p.partition(":")[0] in usb_refs for p in pins):
+            continue
+        # 注意必须按「该引脚号的名称」判断：CH340G 同时有 UD± 与 TXD/RXD，
+        # 若按芯片是否有 UD± 脚就把整条网跳过，串口网永远改不了名。
+        ud_pins = set()
+        for it in items:
+            if _looks_uart_symbol(it, lib):
+                for role in ("UD+", "UD-", "D+", "D-"):
+                    ud_pins.update(f"{it['ref']}:{p}" for p in _p(it, lib, role))
+        if pins & ud_pins:
+            continue
+        # 找串口角色：UART 桥的 TXD/RXD 脚落在本网
+        role = None
+        for it in items:
+            if not _looks_uart_symbol(it, lib):
+                continue
+            for r, label in (("TXD", "TXD"), ("RXD", "RXD")):
+                if any(f"{it['ref']}:{p}" in pins for p in _p(it, lib, r)):
+                    role = label
+                    break
+            if role:
+                break
+        if not role:
+            continue
+        base = f"UART_{role}"
+        new = base
+        n = 2
+        while any(x.get("name") == new for x in ops.nets):
+            new = f"{base}_{n}"
+            n += 1
+        net["name"] = new
+        fixes.append(f"串口网 {name} 原被误标为 USB 差分线（网内实为 "
+                     f"{role} 信号），已改名为 {new}；标准 USB_D± 网名留给真正的 USB 口")
+
+    # 串口网腾出 USB_D± 后，真正的 USB 差分网（此前被挤成 USB_D±_2）回归标准名，
+    # 避免原理图出现「UART 线叫 USB_D±、USB 线反而叫 USB_D±_2」的颠倒标注。
+    for suffix in ("+", "-"):
+        std = f"USB_D{suffix}"
+        alt = f"{std}_2"
+        if any(x.get("name") == std for x in ops.nets):
+            continue
+        target = next((x for x in ops.nets if x.get("name") == alt
+                       and any(p.partition(":")[0] in usb_refs for p in x["pins"])), None)
+        if target:
+            target["name"] = std
+            fixes.append(f"USB 差分网 {alt}（含 USB 连接器脚）回归标准网名 {std}")
+
+
 def _fix_uart_symbol(items, ops, lib, fixes):
     """USB-UART 型号配错符号时，换成真实 UART 符号并按网络语义重映射引脚。
 
@@ -4327,6 +4398,7 @@ def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     _ensure_usb_uart_bridge(items, ops, symbol_lib, fixes)  # USB D± 直连 MCU 串口→补 CH340G
     _split_shared_crystal(items, ops, symbol_lib, fixes)  # 两芯片共用晶振→拆分，MCU 改用悬空的那颗
     _fix_usb(items, ops, symbol_lib, fixes)
+    _fix_uart_usb_net_names(items, ops, symbol_lib, fixes)  # 串口网误标 USB_D±→UART_TXD/RXD
     _fix_uart_missing_link(items, ops, symbol_lib, fixes)  # TXD/RXD 整对漏接→补到 MCU USART 脚
     _fix_uart_txrx_cross(items, ops, symbol_lib, fixes)  # TXD/RXD 与 MCU TX/RX 直连→对调
     _fix_usb_connector_ground(items, ops, symbol_lib, fixes)  # USB 口 GND 悬空 → 补地
