@@ -206,3 +206,68 @@ assert _dist6(new6["CC7"], new6["ZZ9"]) < _dist6(pos6["CC7"], pos6["ZZ9"]), \
 assert len(set(new6.values())) == len(pos6), "元件位置不得重合"
 assert new6["UU9"] == pos6["UU9"], "非晶振网元件不应移动"
 print("晶振电容就近布局验证通过：纯坐标修正，按网名/位号无关")
+
+# USB-UART 桥片 VCC 只挂排针/孤立网：网名任意（NO_SOURCE_RAIL），位号全换。
+# 修复前功能自检应抓到「无电源来源」，修复后桥片 VCC 与 USB VBUS/LDO 输入并轨。
+b7 = {"items": [
+    {"ref": "X8", "name": "主控", "value": "ESP32-WROOM-32",
+     "symbol": "RF_Module:ESP32-WROOM-32", "qty": 1},
+    {"ref": "Q7", "name": "稳压器", "value": "AMS1117-3.3",
+     "symbol": "Regulator_Linear:AMS1117-3.3", "qty": 1},
+    {"ref": "P7", "name": "USB", "value": "Micro USB",
+     "symbol": "Connector:Conn_01x05_Pin", "qty": 1},
+    {"ref": "T7", "name": "桥片", "value": "CH340G",
+     "symbol": "Interface_USB:CH340G", "qty": 1},
+    {"ref": "K7", "name": "扩展排针", "value": "1x20",
+     "symbol": "Connector:Conn_01x20_Pin", "qty": 1},
+    {"ref": "D7", "name": "输入电容", "value": "10uF",
+     "symbol": "Device:C", "qty": 1},
+]}
+n7 = {"nets": [
+    {"name": "RAW_SOURCE", "pins": ["P7:1", "Q7:3", "D7:1"]},
+    {"name": "LOGIC_3V", "pins": ["Q7:2", "X8:2"]},
+    {"name": "NET_GND", "pins": ["P7:5", "Q7:1", "T7:1", "X8:1",
+                                 "X8:15", "X8:38", "X8:39", "D7:2"]},
+    {"name": "NO_SOURCE_RAIL", "pins": ["T7:16", "K7:4"]},
+    {"name": "USB_DATA_P", "pins": ["P7:3", "T7:5"]},
+    {"name": "USB_DATA_M", "pins": ["P7:2", "T7:6"]},
+    {"name": "UART_TO_MCU_T", "pins": ["T7:2", "X8:34"]},
+    {"name": "UART_TO_MCU_R", "pins": ["T7:3", "X8:35"]},
+    {"name": "BRIDGE_XI", "pins": ["T7:7"]},
+    {"name": "BRIDGE_XO", "pins": ["T7:8"]},
+    {"name": "BRIDGE_V3", "pins": ["T7:4"]},
+]}
+assert any("没有稳压器或 USB VBUS" in x
+           for x in check_functional(b7, n7, lib)["issues"]), \
+    "合成桥片电路修复前应报 VCC 无电源来源"
+fixes7 = fix_topology(b7, n7, lib)
+assert any("T7:16" in x and "真实供电网 RAW_SOURCE" in x for x in fixes7), fixes7
+
+def net7(pin):
+    return next((net["name"] for net in n7["nets"] if pin in net["pins"]), None)
+
+assert net7("T7:16") == net7("P7:1") == net7("Q7:3"), \
+    "桥片 VCC 未接到 USB VBUS/LDO 输入网"
+assert net7("K7:4") == net7("P7:1"), "孤立网上的排针脚未随桥片 VCC 并回电源"
+assert check_functional(b7, n7, lib)["ok"], "桥片供电修复后仍有功能错误"
+assert not fix_topology(b7, n7, lib), "桥片供电修复规则不幂等"
+print("USB-UART 桥片供电验证通过：按引脚语义找真实电源，网名/位号无关")
+
+# 桥片 VCC 误接 GND 时，只能救桥片自身 VCC；GND 上的电容/连接器地脚不能跟着并到 5V。
+b8, n8 = copy.deepcopy(b7), copy.deepcopy(n7)
+for net in n8["nets"]:
+    if "T7:16" in net["pins"]:
+        net["pins"].remove("T7:16")
+for net in n8["nets"]:
+    if net["name"] == "NET_GND":
+        net["pins"].append("T7:16")
+fixes8 = fix_topology(b8, n8, lib)
+assert any("T7:16" in x and "真实供电网 RAW_SOURCE" in x for x in fixes8), fixes8
+def net8(pin):
+    return next((net["name"] for net in n8["nets"] if pin in net["pins"]), None)
+
+
+assert net8("T7:16") == net8("P7:1"), "桥片 VCC 未从 GND 救回电源"
+assert net8("P7:5") == net8("D7:2") == "NET_GND", "GND 上的地脚被误并到电源"
+assert check_functional(b8, n8, lib)["ok"], "GND 纠偏后仍有功能错误"
+print("桥片 VCC 误接 GND 验证通过：只救 VCC，不搬 GND 网络")

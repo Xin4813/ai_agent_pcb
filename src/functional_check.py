@@ -528,6 +528,71 @@ def _check_uart_usb_net_names(items: list, by_ref: dict, pin_net: dict,
     return issues, checked
 
 
+def _check_uart_bridge_supply(items: list, by_ref: dict, pin_net: dict,
+                              net_pins: dict, symbol_lib=None) -> tuple[list[str], int]:
+    """USB-UART 桥片 VCC 必须接到真实电源，不能只挂在排针/孤立网。
+
+    网名 `USB_VBUS` 本身不代表有电：若网内只有桥片 VCC 和一个排针脚，
+    插 USB 也取不到电。按引脚语义核对网内成员，避免依赖 U3/J2 位号。
+    """
+    issues: list[str] = []
+    checked = 0
+    try:
+        from .circuit_fix import (_p, _looks_uart_symbol, _is_usb_connector,
+                                  _is_mcu_item)
+    except Exception:
+        return issues, checked
+    for it in items:
+        if not _looks_uart_symbol(it, symbol_lib):
+            continue
+        vcc_pins = _p(it, symbol_lib, "VCC")
+        if not vcc_pins:
+            continue
+        num = next(iter(vcc_pins))
+        ref = it.get("ref", "")
+        net = pin_net.get((ref, num))
+        checked += 1
+        if not net:
+            issues.append(f"{ref} 的 VCC({ref}:{num}) 供电脚悬空——USB 转串口芯片不取电")
+            continue
+        has_source = False
+        for member_ref, member_num in net_pins.get(net, ()):
+            member = by_ref.get(member_ref, {})
+            sym = str(member.get("symbol", "")).lower()
+            label = " ".join(str(member.get(k, "")) for k in ("value", "name", "desc"))
+            if "regulator" in sym and any(
+                    member_num in _p(member, symbol_lib, n)
+                    for n in ("VI", "VIN", "VO", "VOUT")):
+                has_source = True
+                break
+            if _is_mcu_item(member) and any(
+                    member_num in _p(member, symbol_lib, n)
+                    for n in ("VDD", "VDDA", "VBAT")):
+                has_source = True
+                break
+            if _is_usb_connector(member, symbol_lib):
+                nm = ""
+                if symbol_lib:
+                    try:
+                        nm = str(symbol_lib.pin_names(member["symbol"]).get(
+                            int(member_num), ""))
+                    except Exception:
+                        pass
+                if re.search(r"vbus|^vcc$|^5v$", nm, re.I) or re.search(
+                        r"vbus|5v", net, re.I):
+                    has_source = True
+                    break
+            if ("connector" in sym or "conn_01x" in sym) and re.search(
+                    r"5v|vbus|电源输入|power in", label, re.I):
+                has_source = True
+                break
+        if not has_source:
+            issues.append(
+                f"{ref} 的 VCC({ref}:{num}) 接在 {net}，但网内只有用电脚/排针、"
+                f"没有稳压器或 USB VBUS 等电源来源——USB 转串口芯片不取电")
+    return issues, checked
+
+
 def check_functional(bom: dict, netlist: dict, symbol_lib=None) -> dict:
     """检查真正的功能性硬错误，返回结构化结果。"""
     issues: list[str] = []
@@ -654,6 +719,12 @@ def check_functional(bom: dict, netlist: dict, symbol_lib=None) -> dict:
         items, by_ref, pin_net, net_pins, symbol_lib)
     issues.extend(cap_issues)
     checked += cap_checked
+
+    # 4f) USB-UART 桥片 VCC 只在孤立网/排针上：网名像电源但网内无电源来源。
+    bridge_issues, bridge_checked = _check_uart_bridge_supply(
+        items, by_ref, pin_net, net_pins, symbol_lib)
+    issues.extend(bridge_issues)
+    checked += bridge_checked
 
     # 4g) 3.3V 芯片 VDD 网只靠电阻连到稳压输出轨：供电被串联电阻切断。
     #     LLM 会画成 VO─VOUT─R(1k)─VCC─U1:VDD，同时 EN/IO0 上拉也挂在 VCC。

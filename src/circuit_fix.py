@@ -3962,6 +3962,148 @@ def _fix_usb_connector_ground(items, ops, lib, fixes: list[str]) -> None:
                          f"已更正为 USB 连接器标注")
 
 
+def _bridge_supply_net_has_source(ops, items, lib, netname: str) -> bool:
+    """电源网上是否真有供电源（稳压器/USB VBUS/MCU VDD），而非只有用电脚。
+
+    ERC 只看「脚接了网」，功能自检若只看网名会把 `USB_VBUS` 这类孤立网
+    误判为 5V 电源。这里按引脚语义核对网内成员，供下面的桥片供电修复和
+    功能自检共用，避免网名/位号特判。
+    """
+    if not netname or netname == _gnd_net(ops):
+        return False
+    by_ref = {it.get("ref", ""): it for it in items}
+    for pin in ops.members(netname):
+        ref, _sep, num = pin.partition(":")
+        it = by_ref.get(ref)
+        if not it:
+            continue
+        sym = str(it.get("symbol", "")).lower()
+        if "regulator" in sym:
+            if any(num in _p(it, lib, n) for n in ("VI", "VIN", "VO", "VOUT")):
+                return True
+        if _is_usb_connector(it, lib):
+            if _connector_vbus_pin(ops, it, lib) == num:
+                return True
+            if lib:
+                try:
+                    nm = str(lib.pin_names(it["symbol"]).get(int(num), ""))
+                    if re.search(r"vbus|^vcc$|^5v$", nm, re.I):
+                        return True
+                except Exception:
+                    pass
+        if _is_mcu_item(it) and any(
+                num in _p(it, lib, n) for n in ("VDD", "VDDA", "VBAT")):
+            return True
+        label = " ".join(str(it.get(k, "")) for k in ("value", "name", "desc"))
+        if ("connector" in sym or "conn_01x" in sym) and re.search(
+                r"5v|vbus|电源输入|power in", label, re.I):
+            return True
+    return False
+
+
+def _bridge_supply_target(ops, items, lib, exclude: str) -> str | None:
+    """为 USB-UART 桥片挑一条真实供电网：USB VBUS > 稳压器输入 > 稳压输出。"""
+    by_ref = {it.get("ref", ""): it for it in items}
+    # ① 物理 USB 口的 VBUS（通常已由 _fix_usb_connector_vbus 接到稳压输入）
+    for it in items:
+        if not _is_usb_connector(it, lib):
+            continue
+        num = _connector_vbus_pin(ops, it, lib)
+        if num is None:
+            continue
+        net = ops.name(f"{it['ref']}:{num}")
+        if (net and net != exclude
+                and _bridge_supply_net_has_source(ops, items, lib, net)):
+            return net
+    # ② 稳压器输入：CH340G 的 VCC 是 5V 域，V3 才是由内部 LDO 降压的旁路点
+    for it in items:
+        if "regulator" not in str(it.get("symbol", "")).lower():
+            continue
+        for role in ("VI", "VIN"):
+            for p in _p(it, lib, role):
+                net = ops.name(f"{it['ref']}:{p}")
+                if (net and net != exclude
+                        and _bridge_supply_net_has_source(ops, items, lib, net)):
+                    return net
+    # ③ 稳压器输出 / MCU VDD：部分板子给桥片直接供 3.3V，也视为真实电源
+    for it in items:
+        if "regulator" in str(it.get("symbol", "")).lower():
+            roles = ("VO", "VOUT")
+        elif _is_mcu_item(it):
+            roles = ("VDD", "VDDA", "VBAT")
+        else:
+            continue
+        for role in roles:
+            for p in _p(it, lib, role):
+                net = ops.name(f"{it['ref']}:{p}")
+                if (net and net != exclude
+                        and _bridge_supply_net_has_source(ops, items, lib, net)):
+                    return net
+    by_ref.clear()
+    return None
+
+
+def _fix_uart_bridge_supply(items, ops, lib, fixes: list[str]) -> None:
+    """USB-UART 桥片的 VCC 不能只挂在排针/孤立网，必须接到真实电源。
+
+    典型形态：U3:16(CH340G VCC) 与 J2:4 同在 `USB_VBUS`，而 J1 的 VBUS
+    和稳压器 VI 却在另一张 `VCC` 网。ERC/功能/视觉/安全都可能全绿（脚都
+    接了线），但插上 USB 后桥片根本不取电。判据只看引脚语义和网内是否有
+    真实电源，不依赖 U3/J2/USB_VBUS 这些具体名字。
+    """
+    for uart in items:
+        if not _looks_uart_symbol(uart, lib):
+            continue
+        vcc_pins = _p(uart, lib, "VCC")
+        if not vcc_pins:
+            continue
+        pin = f"{uart['ref']}:{next(iter(vcc_pins))}"
+        current = ops.name(pin)
+        if not current:
+            continue                       # 悬空电源脚由 _fix_dangling_chip_power 处理
+        if _bridge_supply_net_has_source(ops, items, lib, current):
+            continue                       # 已接真实电源，幂等
+        target = _bridge_supply_target(ops, items, lib, current)
+        if not target:
+            continue
+        by_ref = {it.get("ref", ""): it for it in items}
+        gnd = _gnd_net(ops)
+        # 桥片 VCC 误接 GND 时，GND 上的电容/连接器地脚绝不能跟着搬走；
+        # 只把桥片自己的 VCC 脚救回电源。非 GND 的孤立电源网才整体并回。
+        current_is_gnd = bool(gnd) and current == gnd
+        moved: list[str] = []
+        for other in list(ops.members(current)):
+            if other == pin:
+                ops.attach(other, target)
+                moved.append(other)
+                continue
+            if current_is_gnd:
+                continue
+            ref, _sep, num = other.partition(":")
+            it = by_ref.get(ref)
+            if it is None:
+                continue
+            sym = str(it.get("symbol", "")).lower()
+            if ("connector" in sym or "conn_01x" in sym
+                    or sym.startswith(("device:r", "device:c", "device:l"))):
+                ops.attach(other, target)
+                moved.append(other)
+                continue
+            if lib:
+                try:
+                    nm = str(lib.pin_names(it["symbol"]).get(int(num), ""))
+                except Exception:
+                    nm = ""
+                if re.search(r"vcc|vdd|vbus|vbat|^5v$|vin|电源", nm, re.I):
+                    ops.attach(other, target)
+                    moved.append(other)
+        if moved:
+            fixes.append(
+                f"{uart['ref']} 的 VCC 脚 {pin} 原在 {current}（网内只有用电脚/排针，"
+                f"无电源来源），已接到真实供电网 {target}：{', '.join(sorted(moved))}"
+                f"（否则 USB 转串口芯片不取电）")
+
+
 def _fix_usb_connector_vbus(items, ops, lib, fixes: list[str]) -> None:
     """接了 USB D± 的连接器，VBUS 脚必须接到稳压器输入/5V 网。
 
@@ -4635,6 +4777,7 @@ def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     _fix_uart_txrx_cross(items, ops, symbol_lib, fixes)  # TXD/RXD 与 MCU TX/RX 直连→对调
     _fix_usb_connector_ground(items, ops, symbol_lib, fixes)  # USB 口 GND 悬空 → 补地
     _fix_usb_connector_vbus(items, ops, symbol_lib, fixes)  # USB VBUS 孤立网 → 稳压器输入/5V
+    _fix_uart_bridge_supply(items, ops, symbol_lib, fixes)  # 桥片 VCC 只在排针/孤立网 → 接真实电源
     _fix_usb_id_pin(items, ops, symbol_lib, fixes)  # Micro-B ID 误接 DTR/RTS/GPIO → 悬空
     _fix_uart_osc_bias(items, ops, symbol_lib, fixes)  # XI/XO 被 5V 上拉电阻偏置 → 断开
     _fix_uart_v3_decoupling(items, ops, symbol_lib, fixes)  # V3 电容跨接 5V → 改到 GND
