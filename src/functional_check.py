@@ -655,6 +655,76 @@ def check_functional(bom: dict, netlist: dict, symbol_lib=None) -> dict:
     issues.extend(cap_issues)
     checked += cap_checked
 
+    # 4g) 3.3V 芯片 VDD 网只靠电阻连到稳压输出轨：供电被串联电阻切断。
+    #     LLM 会画成 VO─VOUT─R(1k)─VCC─U1:VDD，同时 EN/IO0 上拉也挂在 VCC。
+    #     ERC/视觉/safety 全绿，但主控经 1k 取电无法工作；网名 VCC/VOUT 都不
+    #     说明拓扑，按引脚语义判断：VDD 网不含电源来源脚、只经电阻到 VO 网。
+    rail = None
+    rail_refs: set[str] = set()
+    for it in items:
+        if "regulator" not in it.get("symbol", "").lower():
+            continue
+        rail_refs.add(it["ref"])
+        for p in _pins(it, symbol_lib, ("VO", "VOUT")).get("VO", []) or \
+                 _pins(it, symbol_lib, ("VO", "VOUT")).get("VOUT", []):
+            nn = pin_net.get((it["ref"], str(p)))
+            if nn:
+                rail = nn
+                break
+        if rail:
+            break
+    if rail:
+        def _sem(r: str, n: str) -> str:
+            it = by_ref.get(r, {})
+            if not it.get("symbol") or not symbol_lib:
+                return ""
+            try:
+                return str(symbol_lib.pin_names(it["symbol"]).get(int(n), "")).upper()
+            except Exception:
+                return ""
+
+        def _is_res_ref(r: str) -> bool:
+            return by_ref.get(r, {}).get("symbol", "").lower().startswith("device:r")
+
+        def _source_pin(r: str, n: str) -> bool:
+            if r in rail_refs:
+                return True
+            sym = by_ref.get(r, {}).get("symbol", "").lower()
+            if "connector:" in sym or "conn_01x" in sym:
+                return True
+            return _sem(r, n) in ("VDD", "VCC", "VBAT", "VDDA", "VO", "VOUT", "VBUS")
+
+        for it in items:
+            need = None
+            from .safety import _chip_vcc as _cv
+            need = _cv(it)
+            if need is None or need > 3.6:
+                continue
+            for p in _pins(it, symbol_lib, ("VDD", "VBAT", "VDDA")).get("VDD", []) + \
+                     _pins(it, symbol_lib, ("VDD", "VBAT", "VDDA")).get("VBAT", []) + \
+                     _pins(it, symbol_lib, ("VDD", "VBAT", "VDDA")).get("VDDA", []):
+                pin = f"{it['ref']}:{p}"
+                sn = pin_net.get((it["ref"], str(p)))
+                if not sn or sn == rail:
+                    continue
+                mem = net_pins.get(sn, set())
+                if len(mem) < 2 or any(_source_pin(r, n) for r, n in mem if (r, n) != (it["ref"], str(p))):
+                    continue
+                bridged = False
+                for r, n in mem:
+                    if not _is_res_ref(r):
+                        continue
+                    other = "2" if n == "1" else "1"
+                    if pin_net.get((r, other)) == rail:
+                        bridged = True
+                        break
+                if bridged:
+                    issues.append(
+                        f"{pin}（VDD）原在 {sn}，仅经电阻串联到稳压输出 {rail}，"
+                        f"供电压降会使芯片失效；应删除串联电阻并把供电脚并入 {rail}")
+                    checked += 1
+                    break
+
     # 4f) 串口 TXD/RXD 网被误标成 USB_D±（网名颠倒，四检全绿但严重误导读图）
     nn_issues, nn_checked = _check_uart_usb_net_names(
         items, by_ref, pin_net, net_pins, symbol_lib)
@@ -772,6 +842,11 @@ def check_functional(bom: dict, netlist: dict, symbol_lib=None) -> dict:
                 by_ref.get(rr, {}).get("symbol", "").lower())
             for rr, _ in gm)
         if not active:
+            continue
+        # 稳压输出轨（网名 VOUT/3V3 等）不是 GPIO 网：网内必然含稳压器 VO 脚。
+        # LLM 把电源指示灯经限流电阻接到该轨是正常接法，不能因轨上另有电阻
+        # 就误报成「GPIO 被上拉、LED 常亮」。真正的供电错误由 4g) 负责。
+        if any(pin_semantic(rr, nn) in ("VO", "VOUT") for rr, nn in gm):
             continue
         for rr, rn in gm:
             if not is_res(rr) or (rr, rn) == (r, other):

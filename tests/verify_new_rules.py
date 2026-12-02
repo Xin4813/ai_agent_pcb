@@ -121,3 +121,50 @@ assert net4("R7:2") == "GPIO_X" and net4("R7:1") == net4("L9:2"), \
 assert check_functional(b4, n4, lib)["ok"], "镜像 LED 修复后仍有功能错误"
 assert not fix_topology(b4, n4, lib), "镜像 LED 修复规则不幂等"
 print("镜像 LED 上拉常亮验证通过：删上拉并改阴极接地，按网名/位号无关")
+
+# VDD 网经串联电阻挂到稳压输出轨：网名任意（SUPPLY_RAIL / CORE_VDD_TEST），
+# 位号全部换掉，验证按引脚语义识别并删电阻并轨，不误伤电源指示灯。
+b5 = {"items": [
+    {"ref": "Q1", "name": "主控", "value": "ESP32-WROOM-32",
+     "symbol": "RF_Module:ESP32-WROOM-32", "qty": 1},
+    {"ref": "Q2", "name": "稳压器", "value": "AMS1117-3.3",
+     "symbol": "Regulator_Linear:AMS1117-3.3", "qty": 1},
+    {"ref": "P1", "name": "USB 接口", "value": "Micro USB",
+     "symbol": "Connector:Conn_01x05_Pin", "qty": 1},
+    {"ref": "S1", "name": "EN 上拉", "value": "10k",
+     "symbol": "Device:R", "qty": 1},
+    {"ref": "S4", "name": "IO0 上拉", "value": "10k",
+     "symbol": "Device:R", "qty": 1},
+    {"ref": "S2", "name": "串联电阻", "value": "1k",
+     "symbol": "Device:R", "qty": 1},
+    {"ref": "S3", "name": "LED 限流", "value": "1k",
+     "symbol": "Device:R", "qty": 1},
+    {"ref": "E1", "name": "LED", "value": "red",
+     "symbol": "Device:LED", "qty": 1},
+]}
+n5 = {"nets": [
+    {"name": "SUPPLY_RAIL", "pins": ["Q2:2", "S2:2", "S3:1"]},
+    {"name": "CORE_VDD_TEST", "pins": ["Q1:2", "S1:1", "S4:1", "S2:1"]},
+    {"name": "USB_VBUS", "pins": ["P1:1", "Q2:3"]},
+    {"name": "GND", "pins": ["Q1:1", "Q1:15", "Q1:38", "Q1:39", "Q2:1",
+                             "P1:5", "E1:1"]},
+    {"name": "EN_TEST", "pins": ["Q1:3", "S1:2"]},
+    {"name": "IO0_TEST", "pins": ["Q1:25", "S4:2"]},
+    {"name": "LED_A_TEST", "pins": ["S3:2", "E1:2"]},
+]}
+assert any("串联到稳压输出" in x for x in check_functional(b5, n5, lib)["issues"]), \
+    "合成电路修复前应报 VDD 经电阻串联供电"
+fixes5 = fix_topology(b5, n5, lib)
+assert any("串联电阻 S2" in x for x in fixes5), fixes5
+
+def net5(pin):
+    return next((net["name"] for net in n5["nets"] if pin in net["pins"]), None)
+
+assert all("S2" not in pin for net in n5["nets"] for pin in net["pins"]), \
+    "串联电阻未从所有网络中摘除"
+assert net5("Q1:2") == net5("Q2:2") == net5("S1:1") == net5("S4:1"), \
+    "VDD/上拉未并入稳压输出轨"
+assert net5("E1:2") == net5("S3:2"), "电源指示灯回路被破坏"
+assert check_functional(b5, n5, lib)["ok"], "串联电阻修复后仍有功能错误"
+assert not fix_topology(b5, n5, lib), "串联电阻修复规则不幂等"
+print("VDD 串联电阻供电验证通过：按引脚语义并轨删电阻，按网名/位号无关")

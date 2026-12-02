@@ -595,6 +595,97 @@ def _fix_dangling_chip_power(items, ops, lib, fixes: list[str]) -> None:
                     f"{'悬空' if not net else '仅单脚网 ' + net}，已接到 3.3V 网 {rail}")
 
 
+def _fix_vdd_series_resistor_on_rail(items, ops, lib, fixes: list[str]) -> None:
+    """3.3V 芯片 VDD 网若只靠电阻连到稳压输出轨，判为供电被串联电阻切断。
+
+    变体（ERC/视觉/safety 全绿，芯片实际无法工作）：
+      U2:2(VO) ─ VOUT ─ R3(1k) ─ VCC ─ U1:2(VDD), R1/R2 上拉按键
+    VDD 经 1k 取电时压降过大，主控根本带不动；网名 VCC/VOUT 都不说明拓扑，
+    必须按引脚语义识别：供电网含 3.3V 芯片 VDD/VBAT/VDDA 脚、不含任何电源
+    来源脚，且恰有电阻把它接到稳压输出轨 → 删该电阻并把整网并入轨。
+    这样 EN/IO0 上拉也自然回到 3.3V，LED 电源指示灯仍留在输出轨。
+    """
+    rail = None
+    reg_refs: set[str] = set()
+    for it in items:
+        v = _regulator_output(it)
+        if v is None or abs(v - 3.3) >= 0.2:
+            continue
+        reg_refs.add(it["ref"])
+        for p in _p(it, lib, "VO") or _p(it, lib, "VOUT"):
+            n = ops.name(f"{it['ref']}:{p}")
+            if n:
+                rail = n
+                break
+        if rail:
+            break
+    if not rail:
+        return
+
+    by_ref = {it["ref"]: it for it in items}
+    hot = _hot_nets(ops, items, lib)
+
+    def is_res(pin: str) -> bool:
+        ref = pin.partition(":")[0]
+        return by_ref.get(ref, {}).get("symbol", "").lower().startswith("device:r")
+
+    def is_source(pin: str) -> bool:
+        ref, _, num = pin.partition(":")
+        if ref in reg_refs:
+            return True
+        it = by_ref.get(ref, {})
+        sym = it.get("symbol", "").lower()
+        if "connector:" in sym or "conn_01x" in sym:
+            return True
+        sem = ""
+        if lib and it.get("symbol"):
+            try:
+                sem = str(lib.pin_names(it["symbol"]).get(int(num), "")).upper()
+            except Exception:
+                sem = ""
+        return sem in ("VDD", "VCC", "VBAT", "VDDA", "VO", "VOUT", "VBUS")
+
+    for it in items:
+        need = _chip_vcc(it)
+        if need is None or need > 3.6:
+            continue
+        for name in ("VDD", "VBAT", "VDDA"):
+            for p in _p(it, lib, name):
+                pin = f"{it['ref']}:{p}"
+                snet = ops.name(pin)
+                if not snet or snet == rail or snet in hot:
+                    continue
+                mem = ops.members(snet)
+                if len(mem) < 2:
+                    continue
+                # 供电网里除本芯片供电脚外，不能含任何电源来源脚；
+                # 否则可能是有意的分压/隔离，不能贸然合并。
+                if any(is_source(x) for x in mem if x != pin):
+                    continue
+                bridge = None
+                for x in mem:
+                    if not is_res(x):
+                        continue
+                    ref, _, num = x.partition(":")
+                    other = f"{ref}:{'2' if num == '1' else '1'}"
+                    if ops.name(other) == rail:
+                        bridge = (ref, x, other)
+                        break
+                if not bridge:
+                    continue
+                ref, p1, p2 = bridge
+                ops.remove_component(ref, [p1, p2])
+                items[:] = [x for x in items if x.get("ref") != ref]
+                moved = sorted(m for m in mem if m != p1)
+                for m in moved:
+                    ops.attach(m, rail)
+                fixes.append(
+                    f"{pin}（{name}）原在 {snet}，仅经 {ref} 串联到稳压输出 "
+                    f"{rail}，供电压降会使芯片失效；已删除串联电阻 {ref}，"
+                    f"把 {', '.join(moved)} 并入 {rail}")
+                return   # 一次只修一条，交给下一轮迭代收敛
+
+
 def _is_gpio_net(ops, name, items) -> bool:
     """网络含非电源/GND 的活跃引脚（MCU/连接器/其它芯片）→ 视作 GPIO 网。"""
     if not name or _SUPPLY_RE.match(name) or _GND_RE.search(name):
@@ -4526,6 +4617,7 @@ def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     _fix_power_header_return(items, ops, symbol_lib, fixes)  # 2P 电源排针两脚同接电源网→2脚改 GND
     _fix_expansion_header_all_power(items, ops, symbol_lib, fixes)  # 多针扩展排针全脚同接电源网→重布电源/GND/IO
     _fix_dangling_chip_power(items, ops, symbol_lib, fixes)  # VDD/VBAT/VDDA 悬空或单脚网→并到 3.3V
+    _fix_vdd_series_resistor_on_rail(items, ops, symbol_lib, fixes)  # VDD 网经串联电阻挂到稳压轨→删电阻并并轨
     _fix_isolated_switch_pins(items, ops, fixes)  # 按键只有一侧接线→另一侧归 GND
     _fix_reset_pullup(items, ops, symbol_lib, fixes)
     _fix_active_high_reset_button(items, ops, symbol_lib, fixes)  # 8051 RST 按键接 VCC 而非 GND
