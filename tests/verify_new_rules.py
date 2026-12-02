@@ -271,3 +271,53 @@ assert net8("T7:16") == net8("P7:1"), "桥片 VCC 未从 GND 救回电源"
 assert net8("P7:5") == net8("D7:2") == "NET_GND", "GND 上的地脚被误并到电源"
 assert check_functional(b8, n8, lib)["ok"], "GND 纠偏后仍有功能错误"
 print("桥片 VCC 误接 GND 验证通过：只救 VCC，不搬 GND 网络")
+
+# LDO 的 VI 对地无输入储能电容：网名、位号、BOM 文案全避开常见词。
+# 修复前功能自检必须报出；修复后补 ≥1µF 电容且幂等。
+b9 = {"items": [
+    {"ref": "ZQ", "name": "电源调剂", "value": "AMS1117-3.3",
+     "symbol": "Regulator_Linear:AMS1117-3.3", "qty": 1},
+    {"ref": "MP", "name": "入口", "value": "5V",
+     "symbol": "Connector:Conn_01x02_Pin", "qty": 1},
+]}
+n9 = {"nets": [
+    {"name": "ODD_IN", "pins": ["MP:1", "ZQ:3"]},
+    {"name": "ODD_EARTH", "pins": ["MP:2", "ZQ:1"]},
+    {"name": "ODD_OUT", "pins": ["ZQ:2"]},
+]}
+assert any("VI 网 ODD_IN 无 ≥1µF" in x
+           for x in check_functional(b9, n9, lib)["issues"]), \
+    "合成 LDO 修复前应报 VI 无输入电容"
+fixes9 = fix_topology(b9, n9, lib)
+assert any("新增 C1（10uF）" in x and "ZQ" in x for x in fixes9), fixes9
+
+def net9(pin):
+    return next((net["name"] for net in n9["nets"] if pin in net["pins"]), None)
+
+assert net9("C1:1") == "ODD_IN" and net9("C1:2") == "ODD_EARTH", \
+    "输入电容未跨接在 VI 与 GND 之间"
+assert check_functional(b9, n9, lib)["ok"], "输入电容修复后仍有功能错误"
+assert not fix_topology(b9, n9, lib), "输入电容修复规则不幂等"
+
+# 0.1µF / pF 不算输入储能；已有 10µF（含 µ 字符）则不重复补。
+b10, n10 = copy.deepcopy(b9), copy.deepcopy(n9)
+b10["items"][0]["ref"] = "QQ"
+b10["items"][1]["ref"] = "NP"
+for net in n10["nets"]:
+    net["pins"] = [p.replace("ZQ", "QQ").replace("MP", "NP")
+                   .replace("C1", "CC9") for p in net["pins"]]
+b10["items"].append({"ref": "CC9", "name": "小电容", "value": "0.1uF",
+                     "symbol": "Device:C", "qty": 1})
+assert any("无 ≥1µF" in x for x in check_functional(b10, n10, lib)["issues"]), \
+    "0.1µF 不应被当成 LDO 输入储能电容"
+fixes10 = fix_topology(b10, n10, lib)
+assert any("新增 C" in x for x in fixes10), fixes10
+assert check_functional(b10, n10, lib)["ok"], "补 10µF 后仍有功能错误"
+
+b11, n11 = copy.deepcopy(b10), copy.deepcopy(n10)
+for it in b11["items"]:
+    if it["ref"] == "CC9":
+        it["value"] = "10µF"
+assert not fix_topology(b11, n11, lib), "已有 10µF 输入电容时不应重复补"
+assert check_functional(b11, n11, lib)["ok"], "已有 10µF 却被功能自检误报"
+print("LDO 输入电容验证通过：按 VI/GND 引脚语义补 10µF，网名/位号/文案无关")

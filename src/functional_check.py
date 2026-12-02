@@ -416,6 +416,66 @@ def _check_regulator_output_caps(items: list, by_ref: dict, pin_net: dict,
     return issues, checked
 
 
+def _cap_uF(value) -> float | None:
+    """从 BOM 数值里解析微法容量；nF/pF 不算 LDO 输入储能电容。"""
+    s = str(value or "").replace("μ", "u").replace("µ", "u").lower()
+    m = re.search(r"(\d+(?:\.\d+)?)\s*u\s*f", s)
+    if not m:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*u(?![a-z])", s)
+    return float(m.group(1)) if m else None
+
+
+def _check_regulator_input_caps(items: list, by_ref: dict, pin_net: dict,
+                                net_pins: dict, symbol_lib=None) -> tuple[list, int]:
+    """稳压器 VI/VIN 无 ≥1µF 对地输入电容：ERC/视觉/原功能自检都看不出。"""
+    issues: list[str] = []
+    checked = 0
+    if not symbol_lib:
+        return issues, checked
+
+    def norm(name) -> str:
+        return re.sub(r"[~{}]", "", str(name)).replace("_", "").strip().upper()
+
+    for it in items:
+        if _regulator_output(it) is None:
+            continue
+        try:
+            pmap = symbol_lib.pin_names(it.get("symbol", ""))
+        except Exception:
+            continue
+        vi = next((str(num) for num, name in pmap.items()
+                   if norm(name) in ("VI", "VIN")), None)
+        rg = next((str(num) for num, name in pmap.items()
+                   if norm(name) in ("GND", "VSS")), None)
+        if not vi or not rg:
+            continue
+        vi_net = pin_net.get((it["ref"], vi))
+        gnd = pin_net.get((it["ref"], rg))
+        if not vi_net or not gnd or vi_net == gnd:
+            continue
+        checked += 1
+        ok = False
+        for cap in items:
+            sym = str(cap.get("symbol", "")).lower()
+            if not (sym.startswith("device:c") or "cap" in sym
+                    or "电容" in str(cap.get("name", ""))):
+                continue
+            if (_cap_uF(cap.get("value", "")) or 0) < 1.0:
+                continue
+            for pin, other in (("1", "2"), ("2", "1")):
+                if (pin_net.get((cap["ref"], pin)) == vi_net
+                        and pin_net.get((cap["ref"], other)) == gnd):
+                    ok = True
+                    break
+            if ok:
+                break
+        if not ok:
+            issues.append(
+                f"稳压器 {it['ref']} 的 VI 网 {vi_net} 无 ≥1µF 对地输入电容"
+                f"——AMS1117 等 LDO 长线输入易自激、上电纹波过大")
+    return issues, checked
+
+
 def _check_8051_p0_pullups(items: list, by_ref: dict, pin_net: dict,
                            net_pins: dict, symbol_lib=None) -> tuple[list, int]:
     """8051 P0 开漏口作 GPIO 引出时必须有外部上拉（ERC/网表均看不出）。"""
@@ -719,6 +779,12 @@ def check_functional(bom: dict, netlist: dict, symbol_lib=None) -> dict:
         items, by_ref, pin_net, net_pins, symbol_lib)
     issues.extend(cap_issues)
     checked += cap_checked
+
+    # 4e-2) LDO 的 VI 对地无 ≥1µF 输入储能电容：接线全对也会自激/浪涌差。
+    in_issues, in_checked = _check_regulator_input_caps(
+        items, by_ref, pin_net, net_pins, symbol_lib)
+    issues.extend(in_issues)
+    checked += in_checked
 
     # 4f) USB-UART 桥片 VCC 只在孤立网/排针上：网名像电源但网内无电源来源。
     bridge_issues, bridge_checked = _check_uart_bridge_supply(

@@ -455,6 +455,74 @@ def _fix_regulator_output_caps(items, ops, lib, fixes: list[str]) -> None:
                 break
 
 
+def _cap_uF(value) -> float | None:
+    """从 BOM 数值里解析微法容量；nF/pF 不算输入储能电容。"""
+    s = str(value or "").replace("μ", "u").replace("µ", "u").lower()
+    m = re.search(r"(\d+(?:\.\d+)?)\s*u\s*f", s)
+    if not m:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*u(?![a-z])", s)
+    return float(m.group(1)) if m else None
+
+
+def _fix_regulator_input_cap(items, ops, lib, fixes: list[str]) -> None:
+    """稳压器 VI/VIN 对地必须有 ≥1µF 输入电容（AMS1117 建议 10µF）。
+
+    ERC、视觉、原功能自检都只看「脚接上网了没有」：VI 只有电源接口和芯片
+    脚、没有对地储能电容时四检全绿，但 LDO 长线输入易自激、上电浪涌/纹波差。
+    判据按稳压器符号的真实 VI/GND 引脚，不依赖网名、位号或 BOM 文案；
+    已有 ≥1µF 对地电容则不重复补，0.1µF/pF 级不算输入储能。
+    """
+    if not lib:
+        return
+
+    def norm(name) -> str:
+        return re.sub(r"[~{}]", "", str(name)).replace("_", "").strip().upper()
+
+    for reg in items:
+        if _regulator_output(reg) is None:
+            continue
+        try:
+            pmap = lib.pin_names(reg.get("symbol", ""))
+        except Exception:
+            continue
+        vi = next((str(num) for num, name in pmap.items()
+                   if norm(name) in ("VI", "VIN")), None)
+        rg = next((str(num) for num, name in pmap.items()
+                   if norm(name) in ("GND", "VSS")), None)
+        if not vi or not rg:
+            continue
+        vi_net = ops.name(f"{reg['ref']}:{vi}")
+        gnd = ops.name(f"{reg['ref']}:{rg}") or _gnd_net(ops)
+        if not vi_net or not gnd or vi_net == gnd:
+            continue
+        has_cap = False
+        for cap in items:
+            sym = str(cap.get("symbol", "")).lower()
+            if not (sym.startswith("device:c") or "cap" in sym
+                    or "电容" in str(cap.get("name", ""))):
+                continue
+            if (_cap_uF(cap.get("value", "")) or 0) < 1.0:
+                continue
+            for pin, other in (("1", "2"), ("2", "1")):
+                if (ops.name(f"{cap['ref']}:{pin}") == vi_net
+                        and ops.name(f"{cap['ref']}:{other}") == gnd):
+                    has_cap = True
+                    break
+            if has_cap:
+                break
+        if has_cap:
+            continue
+        cref = _add_ref(items, "C")
+        items.append({"ref": cref, "name": "电容（稳压器输入滤波）",
+                      "value": "10uF", "qty": 1,
+                      "symbol": "Device:C", "footprint": ""})
+        ops.attach(f"{cref}:1", vi_net)
+        ops.attach(f"{cref}:2", gnd)
+        fixes.append(
+            f"新增 {cref}（10uF）作为 {reg['ref']} 的 VI 对地输入电容，"
+            f"抑制 LDO 输入纹波/自激（原 VI 网 {vi_net} 无储能电容）")
+
+
 def _fix_regulator_input(items, ops, lib, fixes: list[str]) -> None:
     """稳压器 VI/VIN 悬空时补 5V 输入网（必要时新增 2 针电源接口）。
 
@@ -4758,6 +4826,7 @@ def fix_topology(bom: dict, netlist: dict, symbol_lib=None) -> list[str]:
     _fix_power_input_connector(items, ops, symbol_lib, fixes)  # 标注 5V 的输入口误接 3.3V 网→回到稳压器输入
     _fix_power_header_return(items, ops, symbol_lib, fixes)  # 2P 电源排针两脚同接电源网→2脚改 GND
     _fix_expansion_header_all_power(items, ops, symbol_lib, fixes)  # 多针扩展排针全脚同接电源网→重布电源/GND/IO
+    _fix_regulator_input_cap(items, ops, symbol_lib, fixes)  # LDO 的 VI 无对地储能电容→补 10uF
     _fix_dangling_chip_power(items, ops, symbol_lib, fixes)  # VDD/VBAT/VDDA 悬空或单脚网→并到 3.3V
     _fix_vdd_series_resistor_on_rail(items, ops, symbol_lib, fixes)  # VDD 网经串联电阻挂到稳压轨→删电阻并并轨
     _fix_isolated_switch_pins(items, ops, fixes)  # 按键只有一侧接线→另一侧归 GND
