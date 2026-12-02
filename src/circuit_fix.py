@@ -243,9 +243,12 @@ def _fix_vbus_on_3v3_output(items, ops, lib, fixes):
     """USB VBUS(5V) 若和 3.3V 稳压器输出同网，拆回稳压器输入网。
 
     `_split_v33_from_hot` 靠网名含 5v/vbus 判断「5V 来源脚」，但 LLM 常把
-    VBUS 画进一条叫 +3V3 的网：此时 VBUS 会被当成普通 3.3V 负载一起迁移，
-    结果 5V 仍与稳压器输出/芯片 VDD 短接，只是换了个网名。这里改按
-    **引脚语义**（USB 连接器的 VBUS 脚）与稳压器 VO 是否同网判断，与网名无关。
+    VBUS 画进一条叫 +3V3/+3V3_2 的网：此时 VBUS 会被当成普通 3.3V 负载
+    一起迁移，结果 5V 仍与稳压器输出/芯片 VDD 短接，只是换了个网名。
+    更严重的是 VI/VO 可能本身就同网，稳压器被完全旁路；此时 `_fix_power`
+    也救不了（芯片 VDD 已在「3.3V 网」上）。这里改按**引脚语义**
+    （USB 连接器的 VBUS 脚）与稳压器 VO 是否同网判断，与网名无关；若
+    VI 与 VO 同网/悬空，直接拆出独立的 VBUS↔VI 输入网。
     """
     regs = [it for it in items
             if (v := _regulator_output(it)) is not None and abs(v - 3.3) < 0.2]
@@ -275,10 +278,24 @@ def _fix_vbus_on_3v3_output(items, ops, lib, fixes):
                 continue
             vi_net = ops.name(vi_pin)
             if not vi_net or vi_net == vnet or _GND_RE.search(vi_net):
-                continue
-            ops.attach(vpin, vi_net)
-            fixes.append(f"{it['ref']} 的 VBUS 脚 {vbus} 原接在 3.3V 输出网 {vnet}，"
-                         f"已改接稳压器输入网 {vi_net}，避免 5V 倒灌烧坏 3.3V 芯片")
+                # VI 与 VO 同网（或 VI 悬空/误接地）时稳压器实际上被旁路，
+                # 5V 从 USB VBUS 直接灌进 3.3V 域。此时不能等 _fix_power
+                # 来拆 3.3V 网——它只迁移「芯片供电脚在 5V 网」的情形，
+                # 而这里芯片 VDD 已经和 VO 同网，迁移条件不成立。
+                # 直接按引脚语义把 USB VBUS 与稳压器 VI 一起迁到独立的
+                # 输入网，VO 与其 3.3V 负载留在原网；网名含 5v/vbus 与否
+                # 都不影响判断，因此 +3V3_2 / VCC 这类误导性网名同样适用。
+                in_net = _unique_net_name(ops, f"{reg['ref']}_VIN")
+                ops.attach(vi_pin, in_net)
+                ops.attach(vpin, in_net)
+                fixes.append(
+                    f"{it['ref']} 的 VBUS 脚 {vbus} 与 {reg['ref']} 的 VI/VO "
+                    f"同在 {vnet}，已拆出输入网 {in_net}（VBUS↔VI），"
+                    f"3.3V 负载保留在 {vnet}——避免 5V 绕过稳压器烧坏芯片")
+            else:
+                ops.attach(vpin, vi_net)
+                fixes.append(f"{it['ref']} 的 VBUS 脚 {vbus} 原接在 3.3V 输出网 {vnet}，"
+                             f"已改接稳压器输入网 {vi_net}，避免 5V 倒灌烧坏 3.3V 芯片")
             break
 
 

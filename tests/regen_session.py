@@ -46,7 +46,16 @@ def regen(sid: str, lib: SymbolLib) -> None:
     bom = json.loads(bom_p.read_text(encoding="utf-8"))
     nl = json.loads(nl_p.read_text(encoding="utf-8"))
 
-    fixes = fix_topology(bom, nl, lib)
+    # 与网页 _render_and_package 一致：拓扑修复要迭代到收敛。某些修复会
+    # 为后续规则创造条件（先拆 VBUS/VI，再由后续规则调整电源脚），
+    # 单次 fix_topology 会留下可修问题；旧脚本只跑一次，导致重生成后的
+    # 会话仍带可修错误。这里迭代到无新增修复或达到上限，再统一落盘。
+    fixes: list[str] = []
+    for _ in range(3):
+        round_fixes = fix_topology(bom, nl, lib)
+        if not round_fixes:
+            break
+        fixes.extend(round_fixes)
     if fixes:
         bom_p.write_text(json.dumps(bom, ensure_ascii=False, indent=2), encoding="utf-8")
         nl_p.write_text(json.dumps(nl, ensure_ascii=False, indent=2), encoding="utf-8")

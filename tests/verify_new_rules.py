@@ -13,39 +13,75 @@ from src.safety import check_electrical
 
 lib = SymbolLib(r"C:/Users/Gray/AppData/Local/Programs/KiCad/8.0/share/kicad/symbols")
 d = ROOT / "examples/output/web_sessions/1e980b1d"
-bom = json.loads((d / "bom.json").read_text(encoding="utf-8"))
-nl = json.loads((d / "netlist.json").read_text(encoding="utf-8"))
+if (d / "bom.json").exists() and (d / "netlist.json").exists():
+    bom = json.loads((d / "bom.json").read_text(encoding="utf-8"))
+    nl = json.loads((d / "netlist.json").read_text(encoding="utf-8"))
 
-# 所有位号换名 + 网名换名，验证规则不依赖具体命名
-refs = {it["ref"]: f"{it['ref'][0]}9{it['ref'][1:]}" for it in bom["items"]}
-# LED2_GND -> LED9_GND, LED_A_LED2 -> LED_A_LED9 等
-netmap = {}
-for net in nl["nets"]:
-    if "led2" in net["name"].lower():
-        netmap[net["name"]] = net["name"].lower().replace("led2", "led9")
-    elif "j1" in net["name"].lower():
-        netmap[net["name"]] = net["name"].replace("J1", "J9")
+    # 所有位号换名 + 网名换名，验证规则不依赖具体命名
+    refs = {it["ref"]: f"{it['ref'][0]}9{it['ref'][1:]}" for it in bom["items"]}
+    # LED2_GND -> LED9_GND, LED_A_LED2 -> LED_A_LED9 等
+    netmap = {}
+    for net in nl["nets"]:
+        if "led2" in net["name"].lower():
+            netmap[net["name"]] = net["name"].lower().replace("led2", "led9")
+        elif "j1" in net["name"].lower():
+            netmap[net["name"]] = net["name"].replace("J1", "J9")
 
-b2, n2 = copy.deepcopy(bom), copy.deepcopy(nl)
-for it in b2["items"]:
-    it["ref"] = refs.get(it["ref"], it["ref"])
-for net in n2["nets"]:
-    net["pins"] = [f"{refs.get(p.split(':')[0], p.split(':')[0])}:{p.split(':')[1]}"
-                   if ":" in p else p for p in net["pins"]]
-    net["name"] = netmap.get(net["name"], net["name"])
+    b2, n2 = copy.deepcopy(bom), copy.deepcopy(nl)
+    for it in b2["items"]:
+        it["ref"] = refs.get(it["ref"], it["ref"])
+    for net in n2["nets"]:
+        net["pins"] = [f"{refs.get(p.split(':')[0], p.split(':')[0])}:{p.split(':')[1]}"
+                       if ":" in p else p for p in net["pins"]]
+        net["name"] = netmap.get(net["name"], net["name"])
 
-fixes = fix_topology(b2, n2, lib)
-warnings = check_electrical(b2, n2, lib)
-print("换名后幂等 fixes:", fixes)
-print("换名后安全告警:", len(warnings))
-assert not fixes, "换名后不应再产生修复（原会话已修好）"
-assert not warnings, "换名后不应有安全告警"
+    fixes = fix_topology(b2, n2, lib)
+    warnings = check_electrical(b2, n2, lib)
+    print("换名后幂等 fixes:", fixes)
+    print("换名后安全告警:", len(warnings))
+    assert not fixes, "换名后不应再产生修复（原会话已修好）"
+    assert not warnings, "换名后不应有安全告警"
 
-# 验证关键结构在换名后仍成立：GPIO→R→LED 与 UART GND
-def netof(p):
-    return next((x["name"] for x in n2["nets"] if p in x["pins"]), None)
+    # 验证关键结构在换名后仍成立：GPIO→R→LED 与 UART GND
+    def netof(p):
+        return next((x["name"] for x in n2["nets"] if p in x["pins"]), None)
 
-new_u = refs["U1"]
-assert netof(f"{new_u}:2") == netof(refs["R3"] + ":1"), "GPIO 未接到 LED 限流电阻"
-assert netof(refs["J1"] + ":1") == "GND", "UART GND 未接地"
-print("换名验证通过：规则按结构工作，不依赖具体位号/网名")
+    new_u = refs["U1"]
+    assert netof(f"{new_u}:2") == netof(refs["R3"] + ":1"), "GPIO 未接到 LED 限流电阻"
+    assert netof(refs["J1"] + ":1") == "GND", "UART GND 未接地"
+    print("换名验证通过：规则按结构工作，不依赖具体位号/网名")
+else:
+    print("跳过历史会话换名验证：1e980b1d 不在当前输出目录")
+
+# VI/VO/VBUS 同网旁路：合成一个不含历史会话文件的最小电路，验证规则按
+# 引脚语义拆出独立输入网，不依赖 +3V3_2 这类网名或 U1/U2/J1 位号。
+from src.functional_check import check_functional  # noqa: E402
+
+b3 = {"items": [
+    {"ref": "X1", "name": "主控", "value": "ESP32-WROOM-32",
+     "symbol": "RF_Module:ESP32-WROOM-32", "qty": 1},
+    {"ref": "X2", "name": "稳压器", "value": "AMS1117-3.3",
+     "symbol": "Regulator_Linear:AMS1117-3.3", "qty": 1},
+    {"ref": "P1", "name": "USB 接口", "value": "Micro USB",
+     "symbol": "Connector:Conn_01x05_Pin", "qty": 1},
+    {"ref": "D1", "name": "去耦电容", "value": "0.1uF",
+     "symbol": "Device:C", "qty": 1},
+]}
+n3 = {"nets": [
+    {"name": "MIXED_RAIL", "pins": ["X1:2", "X2:2", "X2:3", "P1:1", "D1:1"]},
+    {"name": "RETURN",
+     "pins": ["X1:1", "X1:15", "X1:38", "X1:39", "X2:1", "P1:5", "D1:2"]},
+]}
+assert not check_functional(b3, n3, lib)["ok"], "合成电路修复前应报 VI/VO 同网"
+fixes3 = fix_topology(b3, n3, lib)
+assert any("拆出输入网" in x for x in fixes3), fixes3
+
+def net3(pin):
+    return next((net["name"] for net in n3["nets"] if pin in net["pins"]), None)
+
+assert net3("X2:3") != net3("X2:2"), "VI/VO 仍同网，稳压器仍被旁路"
+assert net3("P1:1") == net3("X2:3"), "USB VBUS 未回到稳压器输入"
+assert net3("X1:2") == net3("X2:2"), "主控 VDD 未留在 3.3V 输出网"
+assert check_functional(b3, n3, lib)["ok"], "修复后仍有功能错误"
+assert not fix_topology(b3, n3, lib), "VI/VO 拆分规则不幂等"
+print("VI/VO 同网旁路验证通过：按引脚语义拆网，按网名/位号无关")
