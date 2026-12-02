@@ -1280,14 +1280,18 @@ def _fix_led_cathode_resistor_to_gpio(items, ops, lib, fixes: list[str]) -> None
 
 
 def _fix_led_gpio_pullup_always_on(items, ops, lib, fixes: list[str]) -> None:
-    """修复「LED 阳极经限流电阻到 GPIO，但该 GPIO 又被上拉电阻接到电源」。
+    """修复「LED 回 GPIO，但该 GPIO 又被上拉电阻接到电源」导致常亮。
 
-    变体（ERC/视觉/safety/功能全绿，实际灯常亮且 GPIO 拉不下来）：
+    正向变体（ERC/视觉/safety 全绿，功能自检发现灯常亮且 GPIO 拉不下来）：
       3V3 ─R2─ ┬─ U1:2(PC13 GPIO)
                 └─ R3 ─ LED_A ─ LED 阳极 ─ LED 阴极 ─ GND
-    R2 把 GPIO 永久拉高，LED 始终有电流，程序无法关灯。
-    通用修法（按拓扑不按位号/网名）：删除那颗把 GPIO 网拉到电源的电阻，
-    保留 GPIO→R3→LED→GND。只在该网同时含 MCU GPIO 与 LED 限流电阻时动手。
+    镜像变体（LLM 把 LED 阴极和限流电阻一起接回 GPIO，形成并联环）：
+      IO2 ─┬─ U1:24(GPIO) ─ R3 ─ 3V3
+           ├─ R5 ─ LED_A ─ LED 阳极
+           └─ LED 阴极
+    R3 把回路永久拉高，灯不受控；并联形态下 LED 两端甚至没有正确串联。
+    通用修法（按拓扑不按位号/网名）：删除把 GPIO 网拉到电源的电阻；
+    镜像变体同时把 LED 阴极改为 GND，得到 GPIO→限流电阻→LED→GND。
     """
     by_ref = {it["ref"]: it for it in items}
     mcu_refs = {it["ref"] for it in items if _is_mcu_item(it)}
@@ -1308,10 +1312,9 @@ def _fix_led_gpio_pullup_always_on(items, ops, lib, fixes: list[str]) -> None:
                 if it.get("symbol", "").lower().endswith(":led")]:
         a = next(iter(_p(led, lib, "A")), "2")
         k = next(iter(_p(led, lib, "K")), "1")
-        a_net, k_net = ops.name(f"{led['ref']}:{a}"), ops.name(f"{led['ref']}:{k}")
-        if not k_net or not _GND_RE.search(k_net):
-            continue
-        if not a_net:
+        k_pin = f"{led['ref']}:{k}"
+        a_net, k_net = ops.name(f"{led['ref']}:{a}"), ops.name(k_pin)
+        if not a_net or not k_net or _SUPPLY_RE.match(k_net):
             continue
         # LED 阳极网须恰好有一个电阻端（限流电阻 R_led 的 LED 侧）
         a_members = ops.members(a_net)
@@ -1328,6 +1331,11 @@ def _fix_led_gpio_pullup_always_on(items, ops, lib, fixes: list[str]) -> None:
         gm = ops.members(gpio_net)
         # GPIO 网必须含 MCU 脚，且有且仅有另一颗电阻把它上拉到电源
         if not any(p.partition(":")[0] in mcu_refs for p in gm):
+            continue
+        # 只处理两种确定形态：阴极本来接地；或阴极与 GPIO 同网（镜像/并联环）。
+        # 后者若不把阴极改接地，删掉上拉后 LED 仍无回路，只是从常亮变成常灭。
+        mirrored = not _GND_RE.search(k_net) and k_net == gpio_net
+        if not _GND_RE.search(k_net) and not mirrored:
             continue
         pull = None
         for p in gm:
@@ -1346,12 +1354,17 @@ def _fix_led_gpio_pullup_always_on(items, ops, lib, fixes: list[str]) -> None:
         ref, p1, p2 = pull
         ops.remove_component(ref, [p1, p2])
         items[:] = [x for x in items if x.get("ref") != ref]
+        if mirrored:
+            # 镜像/并联形态：阴极原本和 GPIO 同网，限流电阻与 LED 并联。
+            # 阴极改接地后，GPIO→限流电阻→LED→GND 才成为真正可控的串联回路。
+            ops.attach(k_pin, gnd)
         # LED 描述同步为受控状态灯，避免 BOM 仍写「电源指示灯」
         if "电源" in str(led.get("desc", "")) and "指示" in str(led.get("desc", "")):
             led["desc"] = "状态指示灯（GPIO 控制）"
+        extra = "；阴极原与 GPIO 并联，已同时改接 GND" if mirrored else ""
         fixes.append(
             f"LED {led['ref']} 原经 {r_led_pin.partition(':')[0]} 回 GPIO、"
-            f"但 GPIO 被 {ref} 上拉到电源而常亮；已删除上拉电阻 {ref}，"
+            f"但 GPIO 被 {ref} 上拉到电源而常亮；已删除上拉电阻 {ref}{extra}，"
             f"恢复 GPIO→{r_led_pin.partition(':')[0]}→{led['ref']}→GND（可由程序关断）")
 
 

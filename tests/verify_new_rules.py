@@ -85,3 +85,39 @@ assert net3("X1:2") == net3("X2:2"), "主控 VDD 未留在 3.3V 输出网"
 assert check_functional(b3, n3, lib)["ok"], "修复后仍有功能错误"
 assert not fix_topology(b3, n3, lib), "VI/VO 拆分规则不幂等"
 print("VI/VO 同网旁路验证通过：按引脚语义拆网，按网名/位号无关")
+
+# LED 镜像形态：限流电阻与 LED 并联在 GPIO 上，且 GPIO 被上拉到电源。
+# 用 X9/L9/R7/R9 和任意网名验证规则按结构工作，不依赖 cb9232bd 的位号/网名。
+b4 = {"items": [
+    {"ref": "X9", "name": "主控", "value": "ESP32-WROOM-32",
+     "symbol": "RF_Module:ESP32-WROOM-32", "qty": 1},
+    {"ref": "L9", "name": "LED", "value": "blue",
+     "symbol": "Device:LED", "qty": 1},
+    {"ref": "R7", "name": "LED限流电阻", "value": "330",
+     "symbol": "Device:R", "qty": 1},
+    {"ref": "R9", "name": "GPIO上拉电阻", "value": "10k",
+     "symbol": "Device:R", "qty": 1},
+]}
+n4 = {"nets": [
+    {"name": "+3V3_TEST", "pins": ["X9:2", "R9:1"]},
+    {"name": "RETURN_GND_TEST",
+     "pins": ["X9:1", "X9:15", "X9:38", "X9:39"]},
+    {"name": "GPIO_X", "pins": ["X9:24", "R9:2", "R7:2", "L9:1"]},
+    {"name": "ANODE_X", "pins": ["R7:1", "L9:2"]},
+]}
+assert any("上拉到" in x for x in check_functional(b4, n4, lib)["issues"]), \
+    "合成镜像电路修复前应报 GPIO 被上拉"
+fixes4 = fix_topology(b4, n4, lib)
+assert any("上拉电阻 R9" in x and "阴极" in x for x in fixes4), fixes4
+
+def net4(pin):
+    return next((net["name"] for net in n4["nets"] if pin in net["pins"]), None)
+
+assert all("R9" not in pin for net in n4["nets"] for pin in net["pins"]), \
+    "上拉电阻未从所有网络中摘除"
+assert net4("L9:1") == "RETURN_GND_TEST", "LED 阴极未改接 GND"
+assert net4("R7:2") == "GPIO_X" and net4("R7:1") == net4("L9:2"), \
+    "GPIO→限流电阻→LED→GND 串联回路未建立"
+assert check_functional(b4, n4, lib)["ok"], "镜像 LED 修复后仍有功能错误"
+assert not fix_topology(b4, n4, lib), "镜像 LED 修复规则不幂等"
+print("镜像 LED 上拉常亮验证通过：删上拉并改阴极接地，按网名/位号无关")
