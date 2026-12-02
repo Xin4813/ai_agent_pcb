@@ -454,6 +454,12 @@ def _fix_regulator_input(items, ops, lib, fixes: list[str]) -> None:
             if re.search(r"(?:^|[_+])(?:5v|vbus|vin)(?:$|[_+])", net["name"], re.I):
                 vbus = net["name"]
                 break
+    # 守卫：候选「输入电源网」不能是任一 3.3V 稳压器的输出网。LLM 偶尔把
+    # 输出也命名成 +3V3/VCC，_usb_vbus_net 的兜底会把它当输入返回；若照接，
+    # 稳压器 VI 与 VO 同网短接（ERC/功能都查不出，但稳压器失效）。
+    v33_out = _v33_rail_nets(ops, items, lib)
+    if vbus and vbus in v33_out:
+        vbus = None
     for reg in items:
         if "regulator" not in reg.get("symbol", "").lower():
             continue
@@ -1346,6 +1352,7 @@ def _fix_led(items, ops, lib, fixes):
     _fix_led_cathode_resistor_to_gpio(items, ops, lib, fixes)
     _fix_led_gpio_pullup_always_on(items, ops, lib, fixes)
     _fix_led_dead_loop(items, ops, lib, fixes)
+    _fix_led_parallel_resistor_loop(items, ops, lib, fixes)
     _fix_floating_led_gpio(items, ops, lib, fixes)
 
 
@@ -1533,6 +1540,109 @@ def _fix_led_dead_loop(items, ops, lib, fixes):
         fixes.append(
             f"{led['ref']} 的限流电阻 {rref} 原跨接到另一 LED 阳极使回路无驱动，"
             f"改接电源：{supply}→{rref}→{led['ref']}→GND")
+
+
+def _fix_led_parallel_resistor_loop(items, ops, lib, fixes):
+    """修复「LED 与限流电阻并联成孤立闭环」——两端都走不到电源/地/GPIO。
+
+    典型形态（ERC/视觉/safety 全绿、functional 才发现，且 _fix_led_dead_loop
+    因阴极网无 GND 引脚而跳过）：
+      LED 阳极网 = {LED:A, R:1}；LED 阴极网 = {LED:K, R:2}；
+      同一电阻两端分别挂在 LED 两极，构成悬空环，灯不亮。
+    修复（复用已有电阻，不新增元件）：把电阻阴极侧那端迁到主电源网，
+    形成 电源→R→LED阳极→LED阴极 的串联回路；若阴极网本身就是 GND
+    则只需把电阻迁到电源。判据保守：阳极网/阴极网各恰好 = LED 脚 + 该电阻脚，
+    且阳极侧沿电阻 BFS 走不到任何驱动源，避免误伤正常串联灯。
+    """
+    by_ref = {it["ref"]: it for it in items}
+    leds = [it for it in items
+            if it.get("symbol", "").lower().endswith(":led")]
+
+    def pin_sem(ref: str, num: str) -> str:
+        it = by_ref.get(ref, {})
+        sym = it.get("symbol", "")
+        if not (lib and sym):
+            return ""
+        try:
+            names = lib.pin_names(sym)
+            return str(names.get(int(num), names.get(num, ""))).upper()
+        except Exception:
+            return ""
+
+    def is_res(ref):
+        return by_ref.get(ref, {}).get("symbol", "").lower().startswith("device:r")
+
+    def is_gnd_net(netname: str) -> bool:
+        if _GND_RE.search(netname):
+            return True
+        for pin in ops.members(netname):
+            r, _, num = pin.partition(":")
+            if pin_sem(r, num) in ("GND", "VSS", "VSSA", "AGND"):
+                return True
+        return False
+
+    def is_driven(netname: str) -> bool:
+        if is_gnd_net(netname):
+            return False
+        if _SUPPLY_RE.match(netname):
+            return True
+        for pin in ops.members(netname):
+            r, _, num = pin.partition(":")
+            rref = r.partition(":")[0]
+            sym = by_ref.get(rref, {}).get("symbol", "").lower()
+            if sym and not sym.startswith(("device:r", "device:c", "device:l",
+                                            "device:led", "device:crystal")):
+                if pin_sem(rref, num) not in ("GND", "VSS", "VSSA", "AGND"):
+                    return True
+        return False
+
+    # 主电源网：优先 3.3V 稳压输出，其次按引脚语义，最后网名兜底
+    v33 = sorted(_v33_rail_nets(ops, items, lib))
+    supply = v33[0] if v33 else None
+    if supply is None:
+        for net in ops.nets:
+            if is_gnd_net(net["name"]):
+                continue
+            for pin in ops.members(net["name"]):
+                r, _, num = pin.partition(":")
+                if pin_sem(r, num) in ("VCC", "VDD", "VDDA", "VIN", "VI", "VBUS"):
+                    supply = net["name"]
+                    break
+            if supply:
+                break
+    if supply is None:
+        for net in ops.nets:
+            if _SUPPLY_RE.match(net["name"]) and not is_gnd_net(net["name"]):
+                supply = net["name"]
+                break
+    if supply is None:
+        return
+
+    for led in leds:
+        a = next(iter(_p(led, lib, "A")), "2")
+        k = next(iter(_p(led, lib, "K")), "1")
+        apin, kpin = f"{led['ref']}:{a}", f"{led['ref']}:{k}"
+        an, kn = ops.name(apin), ops.name(kpin)
+        if not an or not kn or an == kn:
+            continue
+        # 阳极网/阴极网各恰好 = 该 LED 脚 + 同一电阻的一脚
+        am = [p for p in ops.members(an) if p != apin]
+        km = [p for p in ops.members(kn) if p != kpin]
+        if len(am) != 1 or len(km) != 1:
+            continue
+        ar, kr = am[0].partition(":")[0], km[0].partition(":")[0]
+        if not (is_res(ar) and ar == kr):
+            continue
+        # 阳极侧与阴极侧都不能有驱动源；阴极网也不能是主地（那种由 dead_loop 处理）
+        if is_driven(an) or is_driven(kn) or is_gnd_net(kn):
+            continue
+        # 改接：电阻阴极侧那端 → 电源；LED 阴极 → GND
+        knum = km[0].partition(":")[2]
+        ops.attach(km[0], supply)
+        ops.attach(kpin, "GND")
+        fixes.append(
+            f"{led['ref']} 与限流电阻 {ar} 并联成孤立环（两端都无驱动），"
+            f"已改接为 {supply}→{ar}→{led['ref']}→GND 串联回路")
 
 
 def _fix_one_led(led, items, ops, lib, fixes):

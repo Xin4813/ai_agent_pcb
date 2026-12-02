@@ -200,6 +200,34 @@ function setStatus(show, text){ const s=$('#status'); s.classList.toggle('show',
 function showErr(msg){ const e=$('#err'); e.textContent=msg; e.classList.add('show'); }
 function hideErr(){ $('#err').classList.remove('show'); }
 
+// 轮询异步任务：提交接口立即返回 job_id，这里每 2 秒查一次进度直到完成。
+// 真实 LLM + ERC 闭环可能耗时数分钟，过去后端 600s 硬超时会返回「处理超时」
+// 假失败（后台其实还在跑并真的产出了原理图）。异步化后前端一直等到真实结果。
+async function fetchJob(jobId, onProgress){
+  const t0=Date.now();
+  for(;;){
+    await new Promise(r=>setTimeout(r,2000));
+    let q;
+    try{ const resp=await fetch('/api/job?id='+encodeURIComponent(jobId)); q=await resp.json(); }
+    catch(e){ throw new Error('查询任务状态失败：'+e.message); }
+    if(!q.ok) throw new Error(q.error||'任务查询失败');
+    if(q.state==='running'){
+      const sec=Math.floor((Date.now()-t0)/1000);
+      if(onProgress) onProgress(sec);
+      continue;
+    }
+    if(q.state==='error') throw new Error(q.error||'生成过程出错');
+    return q.data;   // done
+  }
+}
+async function submitJob(url, payload, onProgress){
+  const resp=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(payload)});
+  const ack=await resp.json();
+  if(!ack.ok) throw new Error(ack.error||'提交失败');
+  return await fetchJob(ack.job_id, onProgress);
+}
+
 $('#chips').addEventListener('click', e=>{
   if(e.target.classList.contains('chip')){ $('#prompt').value=e.target.textContent.trim(); }
 });
@@ -223,14 +251,14 @@ $('#revBtn').addEventListener('click', async ()=>{
   if(risky && !window.confirm('⚠️ 该修改涉及电源/电压器件，可能导致板子损坏或芯片不工作。\nERC 不会检查电压匹配，请确认你已核对电气参数。\n\n确定要应用吗？')) return;
   $('#revBtn').disabled=true; $('#revNote').classList.remove('show');
   try{
-    const resp=await fetch('/api/revise',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({session_id:sessionId, instruction, autofix:$('#autofix').checked})});
-    const data=await resp.json();
+    const data=await submitJob('/api/revise',
+      {session_id:sessionId, instruction, autofix:$('#autofix').checked},
+      sec=>showRevNote('正在修改… 已用时 '+sec+' 秒', false));
     if(!data.ok){ showRevNote('修改失败：'+(data.error||'未知错误'), true); return; }
     $('#revInput').value='';
     showRevNote('✓ '+(data.revision||'已应用修改'), false);
     render(data);   // 用新结果整体刷新（SVG/BOM/网表/ERC 全部更新）
-  }catch(e){ showRevNote('网络/服务错误：'+e.message, true); }
+  }catch(e){ showRevNote('修改失败：'+e.message, true); }
   finally{ $('#revBtn').disabled=false; }
 });
 $('#revInput').addEventListener('keydown', e=>{ if(e.key==='Enter'){ $('#revBtn').click(); } });
@@ -256,18 +284,18 @@ $('.schwrap .toolbar').addEventListener('click', e=>{
 $('#go').addEventListener('click', async ()=>{
   const prompt=$('#prompt').value.trim();
   if(!prompt){ showErr('请先填写设计需求'); return; }
-  hideErr(); setStatus(true,'正在调用 AI Agent 设计…（首次约 30–90 秒）');
+  hideErr(); setStatus(true,'正在调用 AI Agent 设计…（真实模型 + 规则闭环约需 2–10 分钟，请耐心等待）');
   $('#revNote').classList.remove('show'); $('#revInput').value=''; sessionId=null;
   $('#go').disabled=true;
   try{
-    const resp=await fetch('/api/design',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({prompt, mock:$('#mock').checked, autofix:$('#autofix').checked})});
-    const data=await resp.json();
+    const data=await submitJob('/api/design',
+      {prompt, mock:$('#mock').checked, autofix:$('#autofix').checked},
+      sec=>setStatus(true,'正在设计… 已用时 '+sec+' 秒（真实模型 + ERC/功能闭环较慢，请勿关闭页面）'));
     if(!data.ok){ setStatus(false); showErr('生成失败：'+(data.error||'未知错误')); return; }
     render(data);
     setStatus(false);
     $('#results').classList.add('show');
-  }catch(e){ setStatus(false); showErr('网络/服务错误：'+e.message+'（请确认后端 server.py 已启动）'); }
+  }catch(e){ setStatus(false); showErr('生成失败：'+e.message); }
   finally{ $('#go').disabled=false; }
 });
 

@@ -23,7 +23,7 @@ import traceback
 import uuid
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -327,6 +327,60 @@ def revise_design(session_id: str, instruction: str, autofix: bool, max_fix: int
     return result
 
 
+# —— 异步任务表 ——
+# 过去 /api/design 用 ev.wait(timeout=600) 硬等：真实 LLM + ERC 闭环稍慢就
+# 返回「处理超时（>600s）」，但后台线程仍在跑并真的产出了原理图——前端拿到
+# 假失败、用户以为生成失败，结果却躺在会话目录里。改为提交即返回 job_id，
+# 后台线程继续跑，前端轮询 /api/job?id=... 直到 done/error，既能显示进度，
+# 也不会因固定超时误报失败。
+_JOBS: dict[str, dict] = {}
+_JOBS_LOCK = threading.Lock()
+JOB_TTL = 3600          # 结果保留 1 小时，供前端刷新页面后仍能取回
+JOB_SYNC_TIMEOUT = 1800  # 兼容 sync=1 的同步调用：最长等 30 分钟，不再 600s 硬切
+
+
+def _new_job(fn) -> str:
+    """提交一个后台任务，立即返回 job_id。"""
+    jid = uuid.uuid4().hex[:12]
+    with _JOBS_LOCK:
+        _JOBS[jid] = {"state": "running", "started": time.time(),
+                      "data": None, "error": None}
+
+    def worker():
+        try:
+            data = fn()
+        except Exception as e:  # noqa: BLE001
+            with _JOBS_LOCK:
+                _JOBS[jid] = {"state": "error", "started": time.time(),
+                              "error": _report_exception(e)}
+        else:
+            with _JOBS_LOCK:
+                _JOBS[jid] = {"state": "done", "started": time.time(),
+                              "data": data, "finished": time.time()}
+        # 顺手清理过期任务，避免长期运行内存增长
+        now = time.time()
+        with _JOBS_LOCK:
+            for k in [k for k, v in _JOBS.items()
+                      if v.get("finished") and now - v["finished"] > JOB_TTL]:
+                _JOBS.pop(k, None)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return jid
+
+
+def _job_status(jid: str) -> dict:
+    with _JOBS_LOCK:
+        job = _JOBS.get(jid)
+    if not job:
+        return {"ok": False, "error": "任务不存在或已过期，请重新生成"}
+    if job["state"] == "running":
+        return {"ok": True, "state": "running",
+                "elapsed": int(time.time() - job["started"])}
+    if job["state"] == "error":
+        return {"ok": True, "state": "error", "error": job["error"]}
+    return {"ok": True, "state": "done", "data": job["data"]}
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body: bytes, ctype="application/json; charset=utf-8"):
         self.send_response(code)
@@ -352,11 +406,15 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/favicon.ico":
             self._send(204, b"")
             return
+        if p == "/api/job":
+            jid = (parse_qs(urlparse(self.path).query).get("id") or [""])[0]
+            self._send(200, json.dumps(_job_status(jid), ensure_ascii=False).encode("utf-8"))
+            return
         self._send(404, b"not found", "text/plain; charset=utf-8")
 
     @staticmethod
-    def _run_async(fn) -> dict:
-        """在子线程里跑耗时任务，用事件把结果交回（避免阻塞服务器）。"""
+    def _run_sync(fn) -> dict:
+        """同步等待任务结果（仅兼容旧的程序化调用；网页走异步轮询）。"""
         result = {}
         ev = threading.Event()
 
@@ -368,8 +426,8 @@ class Handler(BaseHTTPRequestHandler):
             ev.set()
 
         threading.Thread(target=worker, daemon=True).start()
-        ev.wait(timeout=600)
-        return result.get("data", {"ok": False, "error": "处理超时（>600s）"})
+        ev.wait(timeout=JOB_SYNC_TIMEOUT)
+        return result.get("data", {"ok": False, "error": f"处理超时（>{JOB_SYNC_TIMEOUT}s），任务可能仍在后台运行"})
 
     def do_POST(self):
         path = urlparse(self.path).path
@@ -385,20 +443,26 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         autofix = bool(data.get("autofix", True))
+        sync = bool(data.get("sync", False))  # 程序化调用可请求同步等待
         if path == "/api/design":
             prompt = (data.get("prompt") or "").strip()
             mock = bool(data.get("mock", False))
             if not prompt:
                 self._send(400, json.dumps({"ok": False, "error": "需求不能为空"}).encode("utf-8"))
                 return
-            out = self._run_async(lambda: run_design(prompt, mock, autofix))
+            task = lambda: run_design(prompt, mock, autofix)
         else:  # /api/revise
             sid = (data.get("session_id") or "").strip()
             instruction = (data.get("instruction") or "").strip()
             if not sid or not instruction:
                 self._send(400, json.dumps({"ok": False, "error": "缺少 session_id 或修改指令"}).encode("utf-8"))
                 return
-            out = self._run_async(lambda: revise_design(sid, instruction, autofix))
+            task = lambda: revise_design(sid, instruction, autofix)
+
+        if sync:
+            out = self._run_sync(task)
+        else:
+            out = {"ok": True, "job_id": _new_job(task)}
         self._send(200, json.dumps(out, ensure_ascii=False).encode("utf-8"))
 
 
