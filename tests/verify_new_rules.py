@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src.circuit_fix import fix_topology
+from src.kicad_writer import _cluster_crystal_caps
 from src.symbol_lib import SymbolLib
 from src.safety import check_electrical
 
@@ -168,3 +169,40 @@ assert net5("E1:2") == net5("S3:2"), "电源指示灯回路被破坏"
 assert check_functional(b5, n5, lib)["ok"], "串联电阻修复后仍有功能错误"
 assert not fix_topology(b5, n5, lib), "串联电阻修复规则不幂等"
 print("VDD 串联电阻供电验证通过：按引脚语义并轨删电阻，按网名/位号无关")
+
+# 晶振负载电容散落：纯坐标对调，不依赖网名/位号，且不改变网表与坐标集合。
+# 位号刻意用非常规名字，网名也避开 XTAL/GND/VCC 等常见词。
+b6 = {"items": (
+    [{"ref": "ZZ9", "name": "晶振", "value": "12MHz",
+      "symbol": "Device:Crystal", "qty": 1}]
+    + [{"ref": f"RR{i}", "name": "上拉", "value": "10k",
+        "symbol": "Device:R", "qty": 1} for i in range(4)]
+    + [{"ref": "CC7", "name": "晶振负载", "value": "22pF",
+        "symbol": "Device:C", "qty": 1},
+       {"ref": "CC8", "name": "去耦", "value": "0.1uF",
+        "symbol": "Device:C", "qty": 1},
+       {"ref": "UU9", "name": "驱动", "value": "CH340G",
+        "symbol": "Interface_USB:CH340G", "qty": 1}
+])}
+n6 = {"nets": [
+    {"name": "LOOP_A", "pins": [f"RR{i}:1" for i in range(4)]
+     + ["CC8:1", "UU9:1"]},
+    {"name": "LOOP_B", "pins": [f"RR{i}:2" for i in range(4)]
+     + ["CC8:2", "UU9:2"]},
+    {"name": "ODD_NET_NAME", "pins": ["ZZ9:1", "CC7:1", "UU9:3"]},
+    {"name": "OTHER_ODD", "pins": ["ZZ9:2", "UU9:4"]},
+]}
+pos6 = {"ZZ9": (200.0, 150.0), "CC7": (30.0, 150.0), "CC8": (210.0, 120.0)}
+pos6.update({f"RR{i}": (60.0 + 8 * i, 60.0) for i in range(4)})
+pos6["UU9"] = (150.0, 80.0)
+n6_before = json.dumps(n6, sort_keys=True)
+new6 = _cluster_crystal_caps(b6["items"], lib, n6, pos6, "A4")
+assert json.dumps(n6, sort_keys=True) == n6_before, "布局规则不应改动网表"
+assert new6["ZZ9"] == pos6["ZZ9"], "晶振本体不应移动"
+def _dist6(a, b):
+    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+assert _dist6(new6["CC7"], new6["ZZ9"]) < _dist6(pos6["CC7"], pos6["ZZ9"]), \
+    "散落的晶振负载电容应被收回晶振附近"
+assert len(set(new6.values())) == len(pos6), "元件位置不得重合"
+assert new6["UU9"] == pos6["UU9"], "非晶振网元件不应移动"
+print("晶振电容就近布局验证通过：纯坐标修正，按网名/位号无关")

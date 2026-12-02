@@ -540,6 +540,138 @@ def _layout(items, lib, netlist=None, alias=None) -> tuple[dict, str]:
     return positions, "A3"
 
 
+def _cluster_crystal_caps(items, lib, netlist, positions, paper, alias=None) -> dict:
+    """把散落的晶振负载电容收回晶振旁边。
+
+    通用问题：布局按「与主芯片的亲密度」排序，晶振 Y 若与主芯片没有同名网，
+    亲和度为 0 会被排到最后；负载电容却先按 GND/电源落在主芯片周围，于是
+    Y 与 C 被分到图纸两端，线跨整页。典型：CH340G 的 Y1/C5/C6 里 C5 落在
+    x≈31，而 Y1 在 x≈203。
+
+    这是**纯坐标**修正，不碰网表 / BOM / 拓扑 / 位号：只对「与晶振同名网的
+    电容」且距离明显过远者，先在晶振周围栅格上找不重叠的空位；没有空位时
+    与同尺寸、只挂电源/地大网的去耦电容对调位置（等尺寸互换不新增重叠），
+    找不到候选就保持原位。阈值与候选都按几何判断，与网名、位号无关。
+    """
+    cells = {}
+    for it in items:
+        try:
+            pins = lib.get_pins(it["symbol"])
+        except Exception:
+            pins = {}
+        mx = max((abs(p[0]) for p in pins.values()), default=5.0)
+        my = max((abs(p[1]) for p in pins.values()), default=5.0)
+        cells[it["ref"]] = (mx + MARGIN, my + MARGIN)
+
+    syms = {}
+    for it in items:
+        syms[it["ref"]] = str(it.get("symbol", ""))
+
+    all_nets = []
+    for net in (netlist or {}).get("nets", []):
+        members = set()
+        for pinref in net.get("pins", []):
+            ref = str(pinref).partition(":")[0]
+            ref = alias.get(ref, ref) if alias else ref
+            if ref in cells:
+                members.add(ref)
+        all_nets.append(members)
+    nets = [m for m in all_nets if 2 <= len(m) <= 6]
+
+    crystals = {r for r, s in syms.items() if "Crystal" in s}
+    caps = {r for r, s in syms.items()
+            if s.lower().startswith("device:c") and "Crystal" not in s}
+    crystal_members = set(crystals)
+    for m in all_nets:
+        if m & crystals:
+            crystal_members |= m
+    if not crystals or not caps:
+        return positions
+
+    pw, ph = PAPERS[paper]
+    out = dict(positions)
+    FAR = 45.0  # mm：超过一屏宽度的 1/5 才算散落
+
+    for yref in sorted(crystals):
+        yx, yy = out[yref]
+        yhw, yhh = cells[yref]
+        # 其它元件当前占位（电容自身稍后单独处理）
+        occupied = []
+        for ref, (x, y) in out.items():
+            if ref == yref:
+                continue
+            hw, hh = cells[ref]
+            occupied.append((x, y, hw, hh))
+
+        for members in nets:
+            if yref not in members:
+                continue
+            partners = sorted(members - {yref})
+            for cref in sorted(members & caps):
+                if cref not in out:
+                    continue
+                cx, cy = out[cref]
+                dist = ((cx - yx) ** 2 + (cy - yy) ** 2) ** 0.5
+                if dist <= FAR:
+                    continue
+                chw, chh = cells[cref]
+                # 目标位置：晶振四周的栅格空位，优先水平/垂直近邻，再考虑远一格
+                best = None
+                for k in (1, 2):
+                    dx = k * (yhw + chw + 6)
+                    dy = k * (yhh + chh + 6)
+                    for ox, oy in ((dx, 0), (0, dy), (-dx, 0), (0, -dy),
+                                   (dx, dy), (-dx, dy), (dx, -dy), (-dx, -dy)):
+                        tx, ty = _snap(yx + ox), _snap(yy + oy)
+                        if (tx - chw < PAGE_MX or tx + chw > pw - PAGE_MX
+                                or ty - chh < PAGE_MY or ty + chh > ph - PAGE_MY):
+                            continue
+                        if _in_title_block(tx, ty, chw, chh, paper, whole_row=True):
+                            continue
+                        if any(abs(tx - ox2) < chw + hw + 3
+                               and abs(ty - oy2) < chh + hh + 3
+                               for ox2, oy2, hw, hh in occupied):
+                            continue
+                        score = ((tx - yx) ** 2 + (ty - yy) ** 2) ** 0.5
+                        for pref in partners:
+                            if pref in out:
+                                px, py = out[pref]
+                                score += 0.35 * (((tx - px) ** 2 + (ty - py) ** 2) ** 0.5)
+                        if best is None or score < best[0]:
+                            best = (score, tx, ty)
+                    if best is not None:
+                        break
+                if best is not None:
+                    _, tx, ty = best
+                    newdist = ((tx - yx) ** 2 + (ty - yy) ** 2) ** 0.5
+                    if newdist < dist:
+                        out[cref] = (tx, ty)
+                        occupied.append((tx, ty, chw, chh))
+                        continue
+
+                # 晶振四周没有空位：与「只挂电源/地大网、尺寸相同」的普通电容
+                # 对调位置。等尺寸互换不会产生新重叠，也不改纸张/网表/位号；
+                # 被换走的电容只在大网里（电源/地去耦），挪远不影响功能。
+                swap = None
+                for other in sorted(caps - crystal_members - {cref}):
+                    if other not in out or cells[other] != (chw, chh):
+                        continue
+                    o_nets = [m for m in all_nets if other in m]
+                    if not o_nets or any(len(m) < 5 for m in o_nets):
+                        continue
+                    ox, oy = out[other]
+                    od2 = (ox - yx) ** 2 + (oy - yy) ** 2
+                    if od2 + 100 >= dist * dist:
+                        continue
+                    if swap is None or od2 < swap[0]:
+                        swap = (od2, other, ox, oy)
+                if swap is None:
+                    continue
+                _, other, ox, oy = swap
+                out[cref], out[other] = (ox, oy), (cx, cy)
+    return out
+
+
 def _align_connector_buses(items, lib, netlist, positions, alias, paper):
     """把「芯片 ↔ 排针」的并行总线摆成镜像对齐的整齐线束。
 
@@ -756,6 +888,7 @@ def write_schematic(netlist: dict, bom: dict, output_path, symbols_dir,
     lib = SymbolLib(symbols_dir)
     items, alias = _expand_refs(bom["items"])
     positions, paper = _layout(items, lib, netlist, alias)
+    positions = _cluster_crystal_caps(items, lib, netlist, positions, paper, alias)
     auto_mirror = set()
     scrambled = set()
     if auto_bus and not layout_override and not mirror_override:
