@@ -5,6 +5,26 @@
 """
 from __future__ import annotations
 
+
+class UserFacingError(RuntimeError):
+    """可预期的用户提示（非内部错误）：网页端只显示纯文案，不附加异常类型与堆栈行号。
+
+    server 的 _report_exception 依据 user_facing 标记识别这类异常：不写错误日志、
+    只把消息原文回给前端。新增其它“引导用户操作”的提示时直接抛本类即可复用。
+    """
+    user_facing = True
+
+
+# 离线模式下未匹配到内置板卡时的引导文案（列出全部可用示例与触发词）。
+OFFLINE_NO_MATCH = (
+    "离线模式目前只支持 3 个内置示例，您输入的需求没有匹配到：\n"
+    "1. Arduino 最小系统板（输入“Arduino”“atmega328”或“最小系统板”）\n"
+    "2. 8051 最小系统板（输入“8051”或“AT89C51”）\n"
+    "3. 可调直流稳压电源（输入“可调稳压电源”或“0-5V 电源”）\n"
+    "请改用上述任一需求，或取消勾选“离线模式”使用在线模型生成（需配置密钥）。"
+)
+
+
 ARDUINO_MINIMAL = {
     "project": "Arduino 最小系统板 (ATmega328P-PU)",
     "bom": {

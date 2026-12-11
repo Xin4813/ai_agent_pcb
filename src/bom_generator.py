@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from .knowledge import lookup_board
+from .knowledge import lookup_board, UserFacingError, OFFLINE_NO_MATCH
 from .validator import validate_bom, ValidationError
 
 # 常用元件 → 候选 lib_id（按优先级，运行时只保留本机真实存在的）。
@@ -234,7 +234,7 @@ def generate_bom(prompt: str, llm=None, mock: bool = False, max_retries: int = 3
         return _expand_bom_refs(copy.deepcopy(board["bom"])), False
     if mock or llm is None:
         if board is None:
-            raise RuntimeError("离线模式且未匹配到内置板卡；请提供 LLM 密钥以生成。")
+            raise UserFacingError(OFFLINE_NO_MATCH)
         return _expand_bom_refs(copy.deepcopy(board["bom"])), False
 
     # 可用符号目录（本机校验过的真实 lib_id）

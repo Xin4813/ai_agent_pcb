@@ -47,6 +47,10 @@ def _report_exception(exc: Exception) -> str:
       • 完整 traceback 落盘到 server_error.log（含时间）；
       • 响应里附带最后一个业务帧的 文件:行号，用户截图即可定位。
     """
+    # 可预期的用户提示（如离线模式未匹配到内置板卡）：只回纯文案，
+    # 不加异常类型/行号、也不写错误日志——这类是引导信息，不是内部故障。
+    if getattr(exc, "user_facing", False):
+        return str(exc)
     tb = traceback.format_exc()
     try:
         with ERROR_LOG.open("a", encoding="utf-8") as fh:
