@@ -87,6 +87,8 @@ kicad-cli sch erc "examples/output/schematic/<生成的原理图>.kicad_sch" ^
 
 > 最小系统板只连接 VCC/GND/RESET/XTAL1/XTAL2/LED 等必要网络，其余 GPIO 故意留空。系统会自动为悬空引脚补 No-Connect 标志、为电源网络补驱动，因此最终 ERC 为 0 违规；把历史基线 63 条收敛到 0，正是"检查闭环"要展示的内容。若发现某个端口组（如 STM32 的 PB0–PB15）整组一个都没接、而同芯片其它端口已引出，系统会自动新增同针数排针并逐脚引出，无需人工截图指出。
 
+> **关于"DRC 检查闭环"（进阶挑战）的口径**：作业要求的是"让 Agent 自动运行设计规则检查 → 读错误报告 → 改设计 → 再检查，直到通过"。本项目交付物是**原理图**（`.kicad_sch`），尚未进入 PCB 布线阶段；KiCad 在原理图阶段对应的自动规则检查就是 **ERC（Electrical Rules Check，电气规则检查）**。因此本项目的"DRC 检查闭环"以原理图层面的 ERC 自动检查闭环实现：`kicad-cli sch erc` 出报告 → 读取违规项 → 通用规则修复（电源标志 / No-Connect / 拓扑语义）→ 重新生成 → 再跑 ERC，迭代收敛至 0 违规。闭环机制与作业要求完全一致，只是检查载体为原理图 ERC 而非 PCB DRC；答辩时按此口径陈述，不把 ERC 说成已做 PCB DRC。真正的 PCB 设计规则检查（布线后 DRC）属于未开展的展望项。
+
 ERC 只查电气，查不出"文字压线""导线穿过符号""旗标叠在一起"这类**排版重叠**。这部分由独立的布局自检负责（`src/visual_check.py`），与 ERC 互补：
 ```bash
 # 一键扫描所有原理图的排版重叠，有重叠时退出码为 1
@@ -104,6 +106,8 @@ python tests/check_overlaps.py "examples/output/schematic/LM1117稳压电源模�
 - `tests/`      测试
 - `assets/`     符号库等素材
 
-## 7. AI 使用声明
-- 本项目的代码骨架、KiCad S-expression 解析/生成逻辑、ERC 内嵌符号等关键实现，由 AI 辅助生成并在本地调试验证。
+## 7. AI 使用声明与出处
+- **使用模型**：真实 LLM 模式使用 OpenAI 兼容接口，课程提供的模型为 `SDU-AI/DeepSeek-V4-Flash`（见 `config/config.toml`；该文件已 gitignore，仓库只提交 `config.example.toml` 模板，其中地址为占位示例）。离线 `--mock` 模式不调用模型，用内置知识库。
+- AI 辅助范围：本项目的代码骨架、KiCad S-expression 解析/生成逻辑、ERC 内嵌符号、检查脚本与文档排版由 AI 辅助生成，并在本地逐项调试验证；电路方案、板卡选型与核心设计决策由作者把关，关键实现均可口头解释。
 - 离线知识库（Arduino 最小系统板 BOM/网表）为内置示例数据，真实 LLM 模式下由模型根据自然语言需求生成。
+- **代码出处**：本仓库（https://github.com/Xin4813/ai_agent_pcb.git）为作者原创实现，**未直接复制任何开源仓库或往届成果**。项目按课程作业提供的技术路线（自然语言 → BOM → 网表 JSON → KiCad 原理图 → 检查闭环）独立搭建；KiCad 8 开源符号库为 KiCad 项目官方资源，随原理图内嵌以便独立打开。
