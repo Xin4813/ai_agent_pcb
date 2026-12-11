@@ -28,3 +28,5 @@ examples/output/web_sessions/
 docs/答辩PPT/.cache/
 docs/答辩PPT/.slidep/
 docs/答辩PPT/slides/
+# 文档生成中间产物（HTML 草稿），只保留成品 .docx
+output/
