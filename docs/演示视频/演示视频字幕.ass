@@ -1,0 +1,24 @@
+[Script Info]
+Title: AI PCB 设计助手 演示字幕（精简版）
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1200
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+YCbCr Matrix: TV.709
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Microsoft YaHei,34,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,3,2,0,2,60,60,115,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:14.00,Default,,0,0,0,,输入需求：帮我设计一块 Arduino 最小系统板
+Dialogue: 0,0:00:15.00,0:00:30.00,Default,,0,0,0,,开启规则检查闭环，点击「生成原理图」
+Dialogue: 0,0:00:32.00,0:01:12.00,Default,,0,0,0,,在线模式生成中：真实模型 + ERC 闭环（等待段已加速）
+Dialogue: 0,0:01:14.00,0:01:39.00,Default,,0,0,0,,生成完成：ERC 0 违规、功能审查通过，自动修正一处
+Dialogue: 0,0:01:41.00,0:02:34.00,Default,,0,0,0,,原理图预览：ATmega328P 最小系统
+Dialogue: 0,0:02:36.00,0:03:09.00,Default,,0,0,0,,切换 BOM 与引脚网表，逐项核对元件
+Dialogue: 0,0:03:11.00,0:03:24.00,Default,,0,0,0,,复制生成文件的原理图路径
+Dialogue: 0,0:03:26.00,0:03:46.00,Default,,0,0,0,,在 KiCad 中粘贴路径，打开原理图
+Dialogue: 0,0:03:48.00,0:03:57.00,Default,,0,0,0,,KiCad 中的 Arduino 最小系统板原理图

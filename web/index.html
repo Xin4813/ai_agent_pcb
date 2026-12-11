@@ -32,6 +32,9 @@
   .row{display:flex;align-items:center;gap:18px;margin-top:14px;flex-wrap:wrap}
   .switch{display:flex;align-items:center;gap:8px;font-size:13.5px;color:var(--muted);user-select:none}
   .switch input{accent-color:var(--accent);width:16px;height:16px}
+  .switch.disabled{opacity:.45}
+  .switch.disabled input{cursor:not-allowed}
+  .switch.disabled span{cursor:not-allowed}
   .btn{margin-left:auto;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;border:0;
     padding:11px 22px;border-radius:10px;font-size:15px;font-weight:600;cursor:pointer;box-shadow:var(--shadow)}
   .btn:disabled{opacity:.55;cursor:not-allowed}
@@ -137,7 +140,7 @@
     </div>
     <div class="row">
       <label class="switch"><input type="checkbox" id="mock"> 离线模式（无需密钥，用内置示例）</label>
-      <label class="switch"><input type="checkbox" id="autofix" checked> 规则检查闭环（ERC 自动修复）</label>
+      <label class="switch" id="autofixLabel"><input type="checkbox" id="autofix" checked> <span id="autofixText">规则检查闭环（ERC 自动修复）</span></label>
       <button class="btn" id="go">⚡ 生成原理图</button>
     </div>
     <div class="status" id="status"><span class="spinner"></span><span id="statusText">正在设计…</span></div>
@@ -195,6 +198,25 @@
 const $ = s => document.querySelector(s);
 let zoom = 1;
 let sessionId = null;
+
+// 离线模式没有 LLM，ERC 闭环的「自动修复」无法执行；联动禁用并取消勾选，避免误导。
+const _mock = $('#mock'), _autofix = $('#autofix'), _autofixLabel = $('#autofixLabel');
+let _autofixBeforeMock = true;  // 记住用户在离线前的勾选，退出离线时恢复
+function syncAutofix(){
+  if(_mock.checked){
+    if(!_autofix.disabled) _autofixBeforeMock = _autofix.checked;
+    _autofix.checked = false;
+    _autofix.disabled = true;
+    _autofixLabel.classList.add('disabled');
+    $('#autofixText').textContent = '规则检查闭环（离线模式不可用）';
+  }else{
+    _autofix.disabled = false;
+    _autofix.checked = _autofixBeforeMock;
+    _autofixLabel.classList.remove('disabled');
+    $('#autofixText').textContent = '规则检查闭环（ERC 自动修复）';
+  }
+}
+_mock.addEventListener('change', syncAutofix);
 
 function setStatus(show, text){ const s=$('#status'); s.classList.toggle('show', show); if(text) $('#statusText').textContent=text; }
 function showErr(msg){ const e=$('#err'); e.textContent=msg; e.classList.add('show'); }
